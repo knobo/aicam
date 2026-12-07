@@ -42,6 +42,8 @@ KEYS = {
     "weather_amount": float,
     "aurora": float,
     "shooting_stars": float,
+    "figure_size": float,
+    "figure_count": float,
     "ink": str,
     "tool": str,
 }

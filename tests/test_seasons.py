@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 import torch
 
+import scenery
 import seasons
 import shapes3d
 
@@ -46,8 +47,9 @@ def test_the_calendar(day, season):
 
 
 def test_season_is_the_gold_shapes_out_of_season():
-    assert shapes3d.palette_of("shapes:season", datetime.date(2026, 6, 1)) == shapes3d.DEFAULT
-    assert shapes3d.palette_of("shapes:season", datetime.date(2026, 12, 24)) == "christmas"
+    assert scenery.parse("shapes:season", datetime.date(2026, 6, 1)) == scenery.parse("shapes")
+    assert scenery.parse("shapes:season", datetime.date(2026, 12, 24)) == \
+        scenery.parse("shapes:christmas")
 
 
 def test_upright_figures_stay_upright_when_knocked():

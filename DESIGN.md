@@ -222,6 +222,33 @@ the rest of the time. It is fired like a reaction (`trigger: shooting_star`)
 but belongs to the background, which is the only thing that knows whether
 there is a night sky for it to cross.
 
+## A rendered background as a recipe
+
+A rendered background used to be a name that decided everything: wall, figures
+and snow in one palette entry. It is now a recipe with three slots - one wall,
+a cast, layers of sky - in `scenery.py`, which is data and a parser and imports
+no torch, so the panel reads the same registries the renderer does.
+
+The recipe travels as a string, `shapes:night+stars+christmas+snow`. A
+structured message would validate more cleanly, but a background is a string
+in six places - the flag, the socket, the history, the startup defaults,
+RECENT, `@2` - and a string with `+` in it went through all six untouched.
+
+One name alone is a preset, and the presets are the old names, so nothing
+saved anywhere changed meaning. A `+` means ingredients only. The alternative,
+presets as bundles inside a mix with `-snow` to take parts away, made
+`stars+christmas` snow without having said so.
+
+The count slider does not rebuild anything, for the reason the snow's does
+not: 24 figures are always dealt, in the order they should appear, and the
+slider is how many have a size. The rest ease to nothing and are left out of
+the trace, which is the part that costs; dealt round-robin across the groups,
+any prefix of the order is a fair sample of the mix.
+
+Flipping a chip in the panel opens a new background, and the new one inherits
+the old one's swarm when the cast is the same, and its flakes where they have
+the same name. Without that, turning on the aurora made every figure jump.
+
 ## Background replacement that understands depth
 
 A matte only knows "person" and "not person". Hold up a book and it vanishes the
@@ -387,6 +414,37 @@ dependency.
 
 **Bokeh at quarter scale.** Same look as a large kernel for a fraction of the
 cost, and the interpolation softness on the way back up is free.
+
+**One ffmpeg holds the loopback from the panel opening to it closing.** With
+`exclusive_caps=1` the device only announces itself as a camera while something
+is writing to it, so a card program that hands over to the pipeline would take
+the camera away from the meeting in between, and swapping writers is what has
+wedged v4l2loopback before. So under `aicam --hold` one ffmpeg stays
+throughout and only what it is fed changes: a card while waiting and loading,
+the card still while you look at the preview, the picture once told `live`.
+
+**That ffmpeg belongs to a guard, not to aicam.** aicam is torch, CUDA,
+mediapipe and OpenCV in one process, and any of them can take it down without
+a Python exception to catch. When aicam owned the ffmpeg, that closed the
+loopback, and the meeting fell back to the default camera: the failure that
+shows the room is the one a background program must not have. `guard.py`
+imports numpy and OpenCV and nothing else. It reads aicam's frames from a
+FIFO and splices them to ffmpeg unread, counting bytes; when the last writer
+is gone (POLLHUP, which a writer that is merely quiet does not raise) it
+finishes the torn frame with the rest of a card and draws cards until a
+writer is back. Raw video has no framing, so the count is what keeps
+everything after a crash lined up. Checked with `kill -9` on a live aicam:
+same ffmpeg before and after, and the picture from the aicam that took over
+identical to the pixel. A FIFO rather than the guard's stdin because the next
+aicam has to be able to find it.
+
+**Going back to waiting is an `execv` of aicam itself.** Unloading the models
+in place leaves the CUDA context and a few hundred MB of VRAM behind, and
+making an 800-line main loop re-enterable is a rewrite. A fresh Python in the
+same process frees everything, and its end of the guard's FIFO is passed
+across by number (`--sink=fd,pid,width,height`), so the guard never notices.
+Checked: same ffmpeg pid before and after, nothing of aicam's on the GPU while
+it waits. The two seconds torch takes to import again are a still card.
 
 **One unix socket for all control.** The Tk panel, `aicamctl` and any future
 hotkey daemon all speak the same protocol, so the pipeline only ever handles one

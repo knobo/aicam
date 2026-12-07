@@ -5,7 +5,6 @@ import pytest
 import torch
 
 import control
-import gui
 import history
 import shapes3d
 
@@ -22,17 +21,12 @@ def one_shape(kind, hollow, spec="shapes", device="cpu"):
     return bg
 
 
-def test_palettes():
-    assert shapes3d.palette_of("shapes") == shapes3d.DEFAULT
-    assert shapes3d.palette_of("shapes:dusk") == "dusk"
-    with pytest.raises(ValueError):
-        shapes3d.palette_of("shapes:nope")
+def test_specs():
     assert shapes3d.is_shapes_spec("shapes:studio")
+    assert shapes3d.is_shapes_spec("shapes:night+stars+christmas")
     assert not shapes3d.is_shapes_spec("shapes.png")
-
-
-def test_the_panel_lists_every_palette():
-    assert {shapes3d.palette_of(spec) for spec, *_ in gui.SHAPES} == set(shapes3d.PALETTES)
+    with pytest.raises(ValueError):
+        shapes3d.ShapesBackground("shapes:nope", "cpu", torch.float32)
 
 
 def test_specs_survive_the_command_line_and_the_history():
@@ -117,7 +111,7 @@ def test_moving_into_a_shape_kicks_it():
 @pytest.mark.parametrize("spec", ["shapes", "shapes:christmas", "shapes:easter"])
 def test_the_kernel_draws_what_the_reference_draws(spec):
     bg = shapes3d.ShapesBackground(spec, "cuda", torch.float32)
-    bg.snow = None          # the same in both; only the shapes are on trial
+    bg.flakes = {}          # the same in both; only the shapes are on trial
     for _ in range(30):
         bg.swarm.step(1 / 30)
     fast = bg.render(270, 480)

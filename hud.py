@@ -592,6 +592,8 @@ class Header(Widget):
         "MUTED": ("AMBER", "CAM MUTED", 2.4, False),
         "REC": ("RED", "● REC", 0.6, True),
         "BOOTING": ("AMBER", "BOOTING", 0.5, True),
+        "STANDBY": ("AMBER", "CARD OUT · NOT LIVE", 2.4, False),
+        "WAITING": ("CYAN", "CARD OUT", None, False),
         "OFFLINE": ("DEAD", "OFFLINE", None, False),
         "FAILED": ("RED", "FAULT", None, False),
     }

@@ -10,6 +10,7 @@ Licensed under the GNU General Public License v3.0 or later; see LICENSE.
 """
 
 import argparse
+import fcntl
 import math
 import os
 import queue
@@ -19,6 +20,7 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 
 import cv2
 import numpy as np
@@ -33,19 +35,21 @@ import drawing  # noqa: E402
 import effects  # noqa: E402
 import history  # noqa: E402
 import overlays  # noqa: E402
+import scenery  # noqa: E402
 import bootscreen  # noqa: E402
 import particles  # noqa: E402
 import settings as startup  # noqa: E402
 import telemetry  # noqa: E402
 import weather  # noqa: E402
 from control import ControlServer  # noqa: E402
+from guard import close_pipe, open_sink  # noqa: E402,F401
 from depth import DepthEstimator  # noqa: E402
 from scenes import SCENES  # noqa: E402
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 TUNABLE = {"aperture", "light", "rim", "highlights", "blur", "keep_near", "downsample",
            "parallax", "parallax_period", "frame_zoom", "ink_width",
-           "weather_amount", "aurora", "shooting_stars"}
+           "weather_amount", "aurora", "shooting_stars", "figure_size", "figure_count"}
 
 
 # ---------------------------------------------------------------- input and output
@@ -126,39 +130,113 @@ def open_camera(device, width, height, fps):
     return cap, int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)), int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
 
 
-def open_sink(device, width, height, fps):
-    """ffmpeg takes raw RGB on stdin and negotiates the v4l2 format for us."""
-    cmd = [
-        "ffmpeg", "-hide_banner", "-loglevel", "error",
-        "-f", "rawvideo", "-pix_fmt", "rgb24",
-        "-s", f"{width}x{height}", "-r", str(fps), "-i", "-",
-        "-f", "v4l2", "-pix_fmt", "yuv420p", device,
-    ]
-    return subprocess.Popen(cmd, stdin=subprocess.PIPE)
+WEDGED = ("aicam: ffmpeg could not open {}.\n"
+          "If it printed VIDIOC_G_FMT: Invalid argument, the loopback device is\n"
+          "wedged. Reload the module:\n"
+          "  sudo modprobe -r v4l2loopback && sudo modprobe v4l2loopback")
 
 
-def close_pipe(proc, timeout=5):
-    """Shut an ffmpeg down gently.
+class HeldSink:
+    """The loopback as --hold has it: the FIFO into guard.py, and the guard's
+    pid. Not a Popen, because the guard may be one an earlier aicam started,
+    or one this aicam started before restart(); just enough of one for
+    close_pipe and the code that writes frames."""
 
-    A killed ffmpeg leaves v4l2loopback wedged (VIDIOC_G_FMT: Invalid argument
-    on the next run), so let it see EOF, then SIGTERM, and only then give up.
+    guarded = True      # close_pipe: say goodbye before closing, see guard.py
+
+    def __init__(self, fd, pid):
+        self.stdin, self.pid, self.returncode = os.fdopen(fd, "wb"), pid, None
+
+    def poll(self):
+        if self.returncode is None:
+            try:
+                pid, status = os.waitpid(self.pid, os.WNOHANG)
+                if pid:
+                    self.returncode = os.waitstatus_to_exitcode(status)
+            except ChildProcessError:       # a guard we found, not one we started
+                if not os.path.exists(f"/proc/{self.pid}"):
+                    self.returncode = 0
+        return self.returncode
+
+    def wait(self, timeout=None):
+        deadline = time.monotonic() + (timeout or 0)
+        while self.poll() is None:
+            if timeout is not None and time.monotonic() > deadline:
+                raise subprocess.TimeoutExpired("ffmpeg", timeout)
+            time.sleep(0.05)
+        return self.returncode
+
+    def terminate(self):
+        os.kill(self.pid, signal.SIGTERM)
+
+    def kill(self):
+        os.kill(self.pid, signal.SIGKILL)
+
+
+def hold_sink(device, width, height, fps):
+    """The guard holding the loopback, and the size it holds it at.
+
+    The one already there if an aicam before us died and left it showing its
+    card - the meeting has been looking at that, and now gets us without the
+    device ever having closed - and otherwise a new one.
     """
-    if proc is None or proc.poll() is not None:
-        return
-    try:
-        if proc.stdin and not proc.stdin.closed:
-            proc.stdin.close()
-    except OSError:
-        pass
-    try:
-        proc.wait(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        proc.terminate()
+    fifo, pidfile = control.guard_paths(device)
+    started, deadline = None, time.monotonic() + 15
+    while True:
+        if control.guard_pid(device):
+            try:
+                # Opens only if something is reading: a guard that is ready.
+                fd = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
+                break
+            except OSError:
+                pass
+        if started is None:
+            # Its own session: Ctrl-C in our terminal is ours to act on.
+            started = subprocess.Popen(
+                [sys.executable, os.path.join(HERE, "guard.py"), device,
+                 str(width), str(height), str(fps), fifo, pidfile],
+                start_new_session=True)
+        elif started.poll() is not None or time.monotonic() > deadline:
+            started.terminate()
+            sys.exit(WEDGED.format(device))
         try:
-            proc.wait(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait()
+            time.sleep(0.1)
+        except KeyboardInterrupt:       # Ctrl-C before anything holds it for us
+            started.terminate()
+            raise
+    os.set_blocking(fd, True)
+    with open(pidfile) as f:
+        pid, width, height = map(int, f.read().split())
+    return HeldSink(fd, pid), width, height
+
+
+def restart_argv(argv, fd, pid, size, failed=None):
+    """Our own command line again, with the loopback we are handing ourselves."""
+    argv = [a for a in argv if not a.startswith(("--sink=", "--failed="))]
+    argv.append(f"--sink={fd},{pid},{size[0]},{size[1]}")
+    if failed:
+        argv.append(f"--failed={failed}")
+    return argv
+
+
+def restart(sink, size, failed=None):
+    """--hold: back to waiting, as a fresh Python in the same process.
+
+    Every model and the CUDA context go with the old image, which nothing
+    short of that frees. The guard holding the loopback is another process
+    and our end of its FIFO comes along, so the meeting sees a still card for
+    the two seconds this takes and never loses the device. The caller has
+    stopped everything else that writes to it.
+    """
+    sink.stdin.flush()
+    fd = sink.stdin.fileno()
+    os.set_inheritable(fd, True)
+    # Ignored signals stay ignored across exec: an ABORT START that arrives
+    # while Python is starting again would otherwise kill it, loopback and all.
+    signal.signal(signal.SIGUSR1, signal.SIG_IGN)
+    sys.stderr.flush()
+    os.execv(sys.executable, [sys.executable,
+                              *restart_argv(sys.argv, fd, sink.pid, size, failed)])
 
 
 class Preview:
@@ -206,7 +284,9 @@ def open_preview(width, height, fps):
     and raises "function is not implemented" regardless of what you do.
     """
     cmd = [
-        "ffplay", "-hide_banner", "-loglevel", "error",
+        # -autoexit: if aicam dies the window goes with it, instead of
+        # sitting there with your last frame in it.
+        "ffplay", "-hide_banner", "-loglevel", "error", "-autoexit",
         "-fflags", "nobuffer", "-flags", "low_delay",
         "-f", "rawvideo", "-pixel_format", "rgb24",
         "-video_size", f"{width}x{height}", "-framerate", str(fps),
@@ -418,6 +498,10 @@ def apply_background_message(msg, background, device, dtype,
     if fresh is not None:
         # Only after it opened: a typo never reaches the recent list.
         history.remember(msg["background"], history_path)
+        # A rendered background that only changed its wall or its sky keeps
+        # its figures where they were.
+        if hasattr(fresh, "inherit"):
+            fresh.inherit(background)
     if background is not None:
         background.close()
     return fresh
@@ -461,7 +545,14 @@ def build_parser():
                         "clear of you (shapes, shapes:dusk, shapes:studio; shapes:christmas and "
                         "shapes:easter for the seasons' figures, shapes:season to "
                         "pick by the date), or with nothing floating in them: "
-                        "shapes:snow, shapes:stars, shapes:aurora")
+                        "shapes:snow, shapes:stars, shapes:aurora. Or a mix of your "
+                        "own, a wall, figures and sky joined by +: "
+                        "shapes:night+stars+christmas+snow (see README)")
+    p.add_argument("--figure-size", type=float, default=1.0, metavar="0.4-2",
+                   help="rendered backgrounds: how big the figures are, 1 being as designed")
+    p.add_argument("--figure-count", type=float, default=None, metavar="0-24",
+                   help="rendered backgrounds: how many figures are showing "
+                        "(default: as many as the background brings)")
     p.add_argument("--weather", default=None, choices=list(weather.KINDS),
                    help="something falling through the picture, behind you and in "
                         "front, whatever the background is")
@@ -548,12 +639,20 @@ def build_parser():
     p.add_argument("--preview", action=argparse.BooleanOptionalAction, default=False,
                    help="show a window while running")
     p.add_argument("--stats", action="store_true", help="print frame rate")
+    p.add_argument("--hold", action="store_true",
+                   help="how the panel starts it: open the loopback with a card on "
+                        "it and wait - no camera, no models - for `aicamctl engage`; "
+                        "then keep the card out, with the picture in a preview "
+                        "window, until `aicamctl live`. `aicamctl disengage` goes "
+                        "back to waiting without ever letting go of the loopback")
+    p.add_argument("--sink", help=argparse.SUPPRESS)      # restart() to itself
+    p.add_argument("--failed", help=argparse.SUPPRESS)    # likewise: why it is waiting again
     return p
 
 
 # ---------------------------------------------------------------- main
 
-def main():
+def read_args():
     parser = build_parser()
     used = {}
     # Twice: once to learn whether to read the saved defaults at all, then for
@@ -563,8 +662,37 @@ def main():
         if used:
             print(f"aicam: startup defaults from {startup.default_path()}: "
                   + ", ".join(sorted(used)), file=sys.stderr)
-    args = parser.parse_args()
+    return parser.parse_args(), used
+
+
+class Disengage(BaseException):
+    """SIGUSR1 while loading: the panel's ABORT START. Not an Exception, for
+    the reason KeyboardInterrupt is not: a loader's own `except Exception`
+    would take it for a model that failed to load and carry on."""
+
+
+def lock_output(device):
+    """One aicam to a loopback, or exit. Two writers on one is what wedges it.
+
+    The control socket says the same, but not in the seconds a held aicam
+    spends restarting itself, when it has none. The lock is on an fd that
+    restart() carries across, so it is held for as long as the loopback is.
+    """
+    path = os.path.join(os.path.dirname(control.default_socket_path()),
+                        f"aicam-{os.path.basename(device)}.lock")
+    fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        sys.exit(f"aicam: already running on {device} (aicamctl stop)")
+    os.set_inheritable(fd, True)
+
+
+def main():
+    args, used = read_args()
     started = time.monotonic()
+    if args.hold and args.no_control:
+        sys.exit("aicam: --hold waits for a command, so it needs the control socket")
 
     if not args.no_control:
         try:
@@ -586,54 +714,113 @@ def main():
     device = torch.device("cuda")
     dtype = torch.float16 if args.fp16 else torch.float32
 
+    def camera():
+        try:
+            got = open_camera(args.input, args.width, args.height, args.fps)
+        except RuntimeError as exc:
+            sys.exit(f"aicam: {exc}")
+        if got[1:] != (args.width, args.height):
+            print(f"aicam: camera gave {got[1]}x{got[2]}", file=sys.stderr)
+        return got
+
     # The camera and the loopback come first, before any model: the device then
     # shows up in the meeting at once, with a card saying it is starting, rather
     # than ten seconds later. Opening the camera is also the likeliest thing to
     # fail, and better said before the wait than after it.
-    try:
-        cap, width, height = open_camera(args.input, args.width, args.height, args.fps)
-    except RuntimeError as exc:
-        sys.exit(f"aicam: {exc}")
-    if (width, height) != (args.width, args.height):
-        print(f"aicam: camera gave {width}x{height}", file=sys.stderr)
-
-    sink = open_sink(args.output, width, height, args.fps)
-    # ffmpeg takes over a second to fail against a wedged loopback device, so a
-    # shorter check lets it through and we crash later on the first write.
-    time.sleep(1.5)
-    if sink.poll() is not None:
-        cap.release()
-        sys.exit(
-            f"aicam: ffmpeg could not open {args.output}.\n"
-            "If it printed VIDIOC_G_FMT: Invalid argument, the loopback device is\n"
-            "wedged. Reload the module:\n"
-            "  sudo modprobe -r v4l2loopback && sudo modprobe v4l2loopback"
-        )
-    boot = bootscreen.BootScreen(sink, width, height).start()
+    #
+    # Held, the loopback comes before the camera too, which is not opened until
+    # someone engages. Its size then has to be the one asked for rather than the
+    # one the camera gives, and it stays that for as long as the loopback is open.
+    cap = None
+    if args.sink:
+        fd, pid, width, height = map(int, args.sink.split(","))
+        sink = HeldSink(fd, pid)
+    else:
+        lock_output(args.output)
+        if args.hold:
+            sink, width, height = hold_sink(args.output, args.width, args.height, args.fps)
+        else:
+            # A guard left holding its card by a held aicam that died: its
+            # ffmpeg has the loopback, and ours must not open beside it.
+            if control.stop_guard(args.output):
+                waited = time.monotonic()
+                while control.guard_pid(args.output) and time.monotonic() - waited < 10:
+                    time.sleep(0.1)
+            cap, width, height = camera()
+            sink = open_sink(args.output, width, height, args.fps)
+            # ffmpeg takes over a second to fail against a wedged loopback device, so
+            # a shorter check lets it through and we crash later on the first write.
+            time.sleep(1.5)
+            if sink.poll() is not None:
+                cap.release()
+                sys.exit(WEDGED.format(args.output))
+    size = (width, height)
+    boot = bootscreen.BootScreen(sink, width, height, quiet=args.hold,
+                                 fade=not args.sink).start()
 
     # From the sink on, nothing may kill ffmpeg outright: that leaves the
-    # loopback wedged. While loading, SIGTERM (the panel's ABORT) and Ctrl-C
-    # unwind through the except below, which closes it; in the loop they only
-    # set `stop`, and the loop closes it.
-    stop = False
+    # loopback wedged. While loading, SIGTERM and Ctrl-C unwind through the
+    # except below, which closes it; in the loop they only set `stop`, and the
+    # loop closes it. SIGUSR1 is the panel's ABORT START and, held, means back
+    # to waiting rather than gone.
+    stop = again = False
+    quitting = False        # a stop that was asked for: no going back to waiting
 
-    def abort_boot(*_):
-        raise KeyboardInterrupt
+    def abort_boot(signum, _frame):
+        raise Disengage if signum == signal.SIGUSR1 else KeyboardInterrupt
 
-    def handle_signal(*_):
-        nonlocal stop
-        stop = True
+    def handle_signal(signum, _frame):
+        nonlocal stop, again, quitting
+        stop, again = True, signum == signal.SIGUSR1
+        quitting = quitting or not again
 
-    def on_signals(handler):
+    def quit_waiting():
+        """A stop sent while nothing was reading the socket: during a model
+        load, or the tidying up before a restart. It must not be lost."""
+        nonlocal quitting
+        if server is not None and any(m.get("quit") for m in server.drain()):
+            quitting = True
+        return quitting
+
+    def on_signals(handler, usr1=None):
         try:
-            signal.signal(signal.SIGINT, handler)
-            signal.signal(signal.SIGTERM, handler)
+            for signum in (signal.SIGINT, signal.SIGTERM):
+                signal.signal(signum, handler)
+            signal.signal(signal.SIGUSR1, usr1 or handler)
         except ValueError:
             pass    # not the main thread; the caller owns shutdown
+
+    # Up before the models, so the panel can tell waiting from loading from
+    # running, and so there is something to tell `engage`.
+    server = None if args.no_control else ControlServer(args.socket)
+    about = {"hold": args.hold, "pid": os.getpid(), "output": args.output}
+    if args.hold:
+        # Nothing to abort while waiting, so an ABORT START that comes late is
+        # ignored rather than taken for a stop.
+        on_signals(handle_signal, signal.SIG_IGN)
+        server.state = {"phase": "waiting", "failed": args.failed, **about}
+        engaged = False
+        while not (stop or engaged or sink.poll() is not None):
+            for msg in server.drain():
+                stop = stop or bool(msg.get("quit"))
+                engaged = engaged or bool(msg.get("engage"))
+            time.sleep(0.05)
+        if not engaged:
+            boot.stop()
+            server.close()
+            close_pipe(sink)
+            print("aicam: stopped", file=sys.stderr)
+            sys.exit(0 if stop else "aicam: the guard let go of the loopback")
+        # Read again: the panel's STARTUP DEFAULTS may have changed while we waited.
+        args, used = read_args()
+    if server:
+        server.state = {"phase": "loading", **about}
 
     on_signals(abort_boot)
     detector = background_source = None
     try:
+        if cap is None:
+            cap, width, height = camera()
         boot.say("loading the matting model")
         print(f"aicam: loading {args.variant} on {torch.cuda.get_device_name(0)}", file=sys.stderr)
         matting = torch.hub.load("PeterL1n/RobustVideoMatting", args.variant, trust_repo=True)
@@ -676,21 +863,42 @@ def main():
             background_source = None
     except BaseException as exc:
         # Aborted or failed while loading: take the card down and close the
-        # loopback properly, so the next start does not find it wedged.
+        # loopback properly, so the next start does not find it wedged. A
+        # second Ctrl-C must not cut that short, so from here they only flag.
+        on_signals(handle_signal)
         boot.stop()
-        close_pipe(sink)
-        cap.release()
+        if cap is not None:
+            cap.release()
         if detector is not None:
             detector.close()
-        if isinstance(exc, KeyboardInterrupt):
+        quit_waiting()
+        if server is not None:
+            server.close()
+        if args.hold and not quitting and not isinstance(exc, KeyboardInterrupt) \
+                and sink.poll() is None:
+            # Held, the loopback outlives a start that failed or was aborted.
+            failed = None
+            if isinstance(exc, SystemExit):
+                failed = str(exc.code).removeprefix("aicam: ")
+                print(exc.code, file=sys.stderr)
+            elif not isinstance(exc, Disengage):
+                failed = f"{type(exc).__name__}: {exc}"
+                traceback.print_exc()
+            restart(sink, size, failed)
+        close_pipe(sink)
+        if isinstance(exc, (KeyboardInterrupt, Disengage)):
             print("aicam: aborted while starting", file=sys.stderr)
             sys.exit(0)
         raise
     on_signals(handle_signal)
     boot.stop()
 
-    preview = open_preview(width, height, args.fps) if args.preview else None
-    server = None if args.no_control else ControlServer(args.socket)
+    # Held, nothing reaches the loopback but the card until `live` says so, and
+    # the preview is how the picture gets looked at first.
+    live = not args.hold
+    card = bootscreen.card(*size, quiet=True)
+    failed = None
+    preview = open_preview(width, height, args.fps) if args.preview or args.hold else None
     if server:
         print(f"aicam: control socket at {server.path}", file=sys.stderr)
     gpu = telemetry.GpuPoller() if server else None
@@ -737,6 +945,10 @@ def main():
                                         z=args.overlay_z, layer=args.overlay_layer)
 
     settings = {k: getattr(args, k) for k in TUNABLE}
+    if settings["figure_count"] is None:
+        settings["figure_count"] = float(getattr(background_source, "natural", 7))
+    for problem in scenery.registries()["problems"]:
+        print(f"aicam: {scenery.default_path()}: skipped {problem}", file=sys.stderr)
     print(f"aicam: {args.input} -> {args.output} ({width}x{height}), Ctrl-C to stop",
           file=sys.stderr)
 
@@ -806,6 +1018,7 @@ def main():
                     if not ok:
                         print("aicam: lost the camera feed", file=sys.stderr)
                         events.add("camera feed lost")
+                        failed = "lost the camera feed"
                         break
                 else:
                     # The camera used to do the pacing. Sleep out whatever is
@@ -842,8 +1055,12 @@ def main():
 
                 if server is not None:
                     for msg in server.drain():
-                        if msg.get("quit"):
-                            stop = True
+                        if msg.get("quit") or msg.get("disengage"):
+                            stop, again = True, not msg.get("quit")
+                            quitting = quitting or bool(msg.get("quit"))
+                        if "live" in msg:
+                            live = bool(msg["live"])
+                            events.add("live: on" if live else "live: off, card out")
                         if "mirror" in msg:
                             mirror = bool(msg["mirror"])
                         if "auto_frame" in msg:
@@ -929,9 +1146,16 @@ def main():
                                 warn(exc)
                         if "background" in msg:
                             try:
+                                cast = getattr(getattr(background_source, "recipe", None),
+                                               "cast", None)
                                 background_source = apply_background_message(
                                     msg, background_source, device, dtype,
                                     width=width, height=height, fps=args.fps)
+                                # Other figures: as many as they bring. The same
+                                # ones keep the number the slider was left at.
+                                if hasattr(background_source, "recipe") and \
+                                        background_source.recipe.cast != cast:
+                                    settings["figure_count"] = float(background_source.natural)
                                 events.add(f"background: {history.label(background_source.path)}"
                                            if background_source else "background: off")
                             # A bad path, an unknown monitor, a Wayland session: say so
@@ -997,6 +1221,8 @@ def main():
                     background_source.snowfall = settings["weather_amount"]
                     background_source.aurora = settings["aurora"]
                     background_source.shooting_stars = settings["shooting_stars"]
+                    background_source.figures = settings["figure_count"]
+                    background_source.figure_size = settings["figure_size"]
                 # A video background hands over a new frame here; a still one hands
                 # back the same tensor every time.
                 background = background_source.sample(height, width) \
@@ -1008,7 +1234,8 @@ def main():
                     # you in front of it. A background that already snows is
                     # not snowed on twice.
                     if background is not None and not (
-                            falling.kind == "snow" and getattr(background_source, "snow", None)):
+                            falling.kind == "snow"
+                            and "snow" in getattr(background_source, "flakes", ())):
                         background = falling.layer(background, near=False)
 
                 # One virtual camera move per frame, applied to the plate only: the
@@ -1143,7 +1370,12 @@ def main():
                     snapshot = None
 
                 try:
-                    sink.stdin.write(out.tobytes())
+                    # shortcut: a camera of another shape than the loopback was
+                    # opened with is stretched to it; letterbox if that ever shows.
+                    sink.stdin.write(
+                        bootscreen.advert(card, time.time()).tobytes() if not live
+                        else out.tobytes() if (width, height) == size
+                        else cv2.resize(out, size).tobytes())
                 except BrokenPipeError:
                     print("aicam: ffmpeg closed the pipe. If the loopback device is wedged,\n"
                           "  sudo modprobe -r v4l2loopback && sudo modprobe v4l2loopback",
@@ -1165,6 +1397,9 @@ def main():
                     frames, t0 = 0, time.monotonic()
                     if server is not None:
                         server.state = {
+                            "phase": "live" if live else "standby",
+                            "hold": args.hold,
+                            "pid": os.getpid(),
                             "fps": round(fps_now, 1),
                             "particles": pool.count,
                             "hands": detector.hands_visible if detector else 0,
@@ -1201,7 +1436,23 @@ def main():
                             **settings,
                         }
 
+    except Exception as exc:
+        if not args.hold:
+            raise
+        traceback.print_exc()
+        failed = f"{type(exc).__name__}: {exc}"
     finally:
+        if server is not None:
+            # Not "live" any more, for the seconds the tidying takes.
+            server.state = {"phase": "stopping", **about}
+        if args.hold and sink.poll() is None:
+            # The card first: tidying up takes seconds, and the meeting should
+            # spend them looking at that, not at the last frame of you.
+            try:
+                sink.stdin.write(bootscreen.advert(card, time.time()).tobytes())
+                sink.stdin.flush()
+            except Exception:       # a courtesy; what follows is not
+                pass
         if cap is not None:
             cap.release()
         if detector is not None:
@@ -1212,13 +1463,27 @@ def main():
             panel.close()
         if background_source is not None:
             background_source.close()
-        if server is not None:
-            server.close()
-        close_pipe(sink)
-        if recorder is not None:
-            recorder.close()    # here it may block: the file must be finished
-        if preview is not None:
-            preview.close()
+
+        def back():
+            return args.hold and (again or failed) and not quit_waiting() \
+                and sink.poll() is None
+
+        if not back():
+            close_pipe(sink)
+        try:
+            if recorder is not None:
+                recorder.close()    # here it may block: the file must be finished
+            if preview is not None:
+                preview.close()
+        finally:
+            # Asked again here: finishing a recording takes seconds, and a
+            # stop may have come in them.
+            go = back()
+            if server is not None:
+                server.close()
+            if go:
+                restart(sink, size, failed)
+            close_pipe(sink)
     print("\naicam: stopped", file=sys.stderr)
 
 

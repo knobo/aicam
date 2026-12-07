@@ -41,6 +41,12 @@ KINDS = {
 }
 
 
+def flakes(kind, device, seed=7):
+    """What falls for one kind of weather: shapes3d.Snow with that kind's numbers."""
+    import shapes3d
+    return type(kind.title(), (shapes3d.Snow,), KINDS[kind])(device, seed=seed)
+
+
 class Weather:
     """One kind of weather, as the main loop uses it: step, then a far layer
     for the background and a near one for the finished frame."""
@@ -48,7 +54,7 @@ class Weather:
     def __init__(self, kind, device, seed=7):
         import shapes3d
         self.kind = kind
-        self.flakes = type(kind.title(), (shapes3d.Snow,), KINDS[kind])(device, seed=seed)
+        self.flakes = flakes(kind, device, seed=seed)
         self._tan = math.tan(shapes3d.FOV / 2)
 
     def step(self, dt, height, width):

@@ -55,6 +55,10 @@ What it does, in one list:
   fireflies, behind you and in front - and snow that settles on your head and
   shoulders while you sit still. Or a sky with nothing in it: an evening of
   snow, stars, northern lights
+- **Mix your own**: any wall with any figures and any sky - the Christmas
+  figures under the stars, Easter in the snow, gold polyhedra under the northern
+  lights - from chips in the panel or one string, with sliders for how many
+  figures there are and how big, and a file for walls and casts of your own
 - **Draw in the air** with your finger, and the ink keeps the depth you drew it at
 - **Hand gestures** to fire any of it, plus a Tk panel and a CLI for when they misfire
 - **Auto-framing** and a virtual camera move, from one still camera
@@ -150,7 +154,7 @@ takes the file's own size, so a square picture gives you a square camera.
 `./aicam-gui`, or **aicam** from the application menu, opens a HUD that says at
 a glance whether the camera is live, and how the pipeline is doing:
 
-- **CAM LIVE / CAM MUTED / BOOTING / OFFLINE / FAULT** in the header, with the
+- **CAM LIVE / CARD OUT / CAM MUTED / BOOTING / OFFLINE / FAULT** in the header, with the
   model, the camera size, the loopback device and the uptime under it
 - fps against 30, and its last 25 seconds
 - the GPU's load, temperature and VRAM, with aicam's own share marked
@@ -214,6 +218,55 @@ meeting sees a dark card that says *camera starting…* and which step it is on,
 instead of no camera at all for ten seconds. The card is drawn on the CPU at 10
 fps, about 0.6 ms a frame, so it does not hold up the models loading on the
 GPU. ABORT or Ctrl-C while it shows closes the loopback properly.
+
+### From the panel: a card first, then a preview, then live
+
+The panel starts aicam with `--hold`, and that goes further. Three steps, and
+the meeting sees only a quiet **AI CAM** card until the last of them. The name
+is there at once; a second and a half later an emblem has faded in above it, a
+wireframe icosahedron turning inside two rings. It is drawn with lines on the
+CPU, 4 ms a frame at 1080p, so it costs the GPU nothing while you wait. The
+name turns as well, once round in seven seconds: whether the meeting shows the
+picture mirrored or not, it reads the right way round half the time:
+
+| | the meeting sees | you see | button |
+|---|---|---|---|
+| the panel opens | the card | CARD OUT | **▶ ENGAGE** |
+| ENGAGE | the card | the boot log, then a preview window | **✕ ABORT START** |
+| loaded | the card | the finished picture, in the preview | **● GO LIVE** |
+| GO LIVE | you | CAM LIVE | **◼ OFF AIR**, **■ DISENGAGE** |
+
+So you can pick **AI Cam** in Teams the moment the panel is open, join, and
+look at yourself before anyone else does. Until ENGAGE there is no camera
+open, no lamp lit and nothing on the GPU. **OFF AIR** puts the card back in the
+middle of a meeting; **DISENGAGE** goes back to the first row, and frees the
+GPU, without the loopback closing — the meeting keeps its camera throughout. A
+start that fails, because another program has the camera for one, ends on the
+first row too, with the reason in the panel.
+
+**If aicam dies, the card stays.** The loopback is held by a small process of
+its own, `guard.py`, which only passes aicam's frames on. When aicam is gone —
+a crash in a native library, the OOM killer, `kill -9` — the guard draws the
+card itself, so the meeting never falls back to your default camera and the
+room behind you. The panel puts a new aicam behind the guard at once and says
+what happened; ENGAGE and GO LIVE bring the picture back. Only a stop that was
+asked for (`aicamctl stop`, the VIRTUAL CAMERA switch, closing the panel)
+lets go of the loopback, and `aicamctl stop` also releases a guard whose
+aicam is gone. Not covered: an aicam that hangs without dying leaves its last
+frame up, and if ffmpeg itself dies the loopback goes with it.
+
+Closing the panel stops an aicam that only holds a card. With one that is
+running, it asks: stop it too, or leave it in the meeting without the panel.
+**VIRTUAL CAMERA**, under the buttons, turns AI Cam itself off and on while the
+panel stays open: off, the loopback is closed and nothing of aicam runs.
+
+`./aicam` from a terminal is as before: no waiting, and live as soon as it has
+loaded. `./aicam --hold` behaves like the panel's, driven with
+`aicamctl engage`, `live`, `live off` and `disengage`.
+
+The loopback is opened before the camera here, so it gets the size asked for
+(`--width`, `--height`), not the size the camera turns out to give. A camera
+of another size is scaled to fit, and one of another shape is stretched.
 
 ### Cinematic mode
 
@@ -361,15 +414,15 @@ shapes, with the same wall and drifting glows, but nothing floats in them.
 at their own pace; the aurora is three green curtains that fade into violet
 and waver. They snow behind you only - add `--weather` for the half in front.
 
-**How much** is the first two sliders in the panel's WEATHER section, and
-`--weather-amount` and `--aurora` at startup, each from 0 to 2 with 1 as
+**How much** is two sliders, HOW MUCH FALLS under WEATHER and AURORA STRENGTH
+under MIX A BACKGROUND, and `--weather-amount` and `--aurora` at startup, each from 0 to 2 with 1 as
 designed. The first is how many flakes, drops or fireflies there are, for the
 weather and for the snow that `shapes:snow` and `shapes:christmas` bring
 themselves; twice the snow also settles on you twice as fast. The second is the
 aurora's brightness.
 
 The night skies have a **shooting star** now and then, high up, thin and
-faint, gone in 0.7 s. How often is the third slider, `--shooting-stars` at
+faint, gone in 0.7 s. How often is a slider under MIX, `--shooting-stars` at
 startup: so many a minute on average, 0.6 as it comes - one every 50 to 150
 seconds - up to 6, and 0 for never. Dragging it changes when the next one
 comes, not just the ones after. The panel's ☄ SHOOTING STAR button, or
@@ -377,6 +430,72 @@ comes, not just the ones after. The panel's ☄ SHOOTING STAR button, or
 does nothing.
 
 A recording in `green` or `alpha` leaves the weather out, as it does particles.
+
+### Mixing a rendered background
+
+`shapes:christmas` is three things at once: a blue evening wall, the Christmas
+figures, and snow. Each of the three can be chosen by itself:
+
+| | how many | what there is |
+|---|---|---|
+| **wall** | one | `noir`, `dusk`, `studio`, `evening` (Christmas's blue), `cream` (Easter's), `night` (the stars' dark blue), `polar` (the aurora's) |
+| **figures** | any, mixed | the groups `shapes`, `christmas`, `easter`, `season`; or one at a time: `nisse`, `egg`, `hat`, `cube`, `reindeer`, ... |
+| **sky** | any, layered | `stars`, `aurora`, `snow`, `rain`, `leaves`, `petals`, `fireflies` |
+
+The panel's **MIX A BACKGROUND** section has a chip for each. The lit ones are
+what is running; click one to flip it. Changing the wall or the sky leaves the
+figures where they are.
+
+On the command line a mix is the names joined by `+`, in any order:
+
+```sh
+./aicam --background shapes:night+stars+christmas               # Christmas under the stars
+./aicam --background shapes:night+stars+christmas+snow+aurora   # ... in snow and northern lights
+./aicamctl background shapes:polar+stars+aurora+easter          # Easter under the aurora
+./aicamctl background shapes:evening+snow+shapes                # gold polyhedra in the snow
+./aicamctl background shapes:dusk+nisse=2+egg=5+hat+aurora=0.5  # a cast of your own
+./aicamctl set figure_count=6 figure_size=1.4
+```
+
+`name=number` is how many of a figure or a group, or how strong a sky layer.
+One name alone is a preset and means what it always did, so `shapes:christmas`
+still snows; with a `+` every name is only itself, so `christmas` in a mix is
+the figures and the snow is yours to add. A single ingredient takes a `+` after
+it: `shapes:night+` is the bare wall. `gold` or `candy` says what the polyhedra
+are made of, when the wall's own choice is not yours. A name that is nothing is
+refused with the list of what there is, and the old background keeps running.
+
+**HOW MANY FIGURES** and **FIGURE SIZE** are sliders (`--figure-count`,
+`--figure-size`). A background is built with 24 figures and the first slider
+says how many are showing; the rest shrink away and come back the same, so
+dragging it never reshuffles the ones on screen. A group alone starts with
+everyone it has, several share twelve between them, dealt in turn so six of
+`christmas+easter+shapes` is two of each. Figures given a number come first.
+Traced figures are what costs, and only the ones showing are traced: a mix of
+twelve under stars and aurora is about 6 ms a frame at 1080p.
+
+Walls, materials, casts and presets of your own go in
+`~/.config/aicam/scenery.json`:
+
+```json
+{
+  "walls":     {"mint": {"inner": "#d8fff0", "outer": "#7fd8c0",
+                         "glows": ["#ffffff", "#99eeff"], "glow": 0.3}},
+  "materials": {"neon": [["#ff4fd8", "#5a00ff", 0.3], ["#3ef0ff", "#0058ff", 0.3]]},
+  "casts":     {"zoo": ["reindeer", "bunny", "chick=3", "hat"]},
+  "presets":   {"space-christmas": "night+stars+aurora+christmas"}
+}
+```
+
+They get chips, and presets get tiles, the next time the panel starts; aicam
+reads the file again whenever it has changed. An entry that is wrong is left
+out, with the reason on stderr at startup, and the rest still load. White snow
+and stars barely show on the light walls, `studio` and `cream`; nothing stops
+you.
+
+The recent list keeps only the last mix, so flipping chips does not push your
+files off it. **USE WHAT IS RUNNING NOW** saves a mix as the startup background
+like any other.
 
 ### Your screen as the background
 
@@ -653,6 +772,9 @@ Everything is reachable at runtime over that socket:
 ./aicamctl record green [file.mp4]    # you alone on #00FF00, for a chroma key
 ./aicamctl record alpha [file.webm]   # you alone, transparent (VP9)
 ./aicamctl record stop
+./aicamctl engage                     # --hold: open the camera, load the models
+./aicamctl live                       # --hold: let the picture out; 'live off' for the card
+./aicamctl disengage                  # --hold: back to waiting, loopback still open
 ./aicamctl stop                       # shut the pipeline down cleanly
 ```
 
@@ -669,7 +791,7 @@ playing where it was rather than restarting it.
 
 `stop` is the right way to end a run. aicam closes its ffmpeg by letting it see
 EOF, then SIGTERM, and only then gives up — a killed ffmpeg is what leaves
-v4l2loopback wedged for the next run. The panel's **ENGAGE/DISENGAGE** button goes
+v4l2loopback wedged for the next run. The panel's buttons go
 through the same socket, and aicam refuses to start beside a running instance,
 because two writers on one loopback device is exactly what wedges it.
 

@@ -11,16 +11,18 @@ sketch them, then turned into the renderer's frame (y down, z away) and scaled
 so they reach a radius of 1, like every other shape.
 
 `shapes:christmas` and `shapes:easter` float them; `shapes:season` picks by
-the date and is the plain golden shapes the rest of the year.
+the date and is the plain golden shapes the rest of the year. Who is in which
+season, and the calendar, are in scenery.py, which also lets any of them into
+any other background.
 """
 
-import datetime
 import functools
 import math
 
 import numpy as np
 
 import shapes3d as s3
+from scenery import easter, first_advent, season_of  # noqa: F401  (the calendar moved)
 
 # ---------------------------------------------------------------- materials
 # (light end, dark end, metal), as in shapes3d.MATERIALS.
@@ -425,40 +427,12 @@ FIGURES = {
 # These stand up and sway; the rest tumble like the polyhedra.
 UPRIGHT = {"nisse", "reindeer", "sleigh", "tree", "chick", "bunny", "daffodil"}
 
-# Who comes to each season: everyone once, then the rest from `more`, so a
-# swarm is never short of presents.
-SEASONS = {
-    "christmas": dict(cast=["present", "gingerbread", "nisse", "reindeer", "sleigh",
-                            "tree", "bauble", "present", "star", "present"],
-                      more=["present", "bauble", "gingerbread"]),
-    "easter": dict(cast=["egg", "chick", "bunny", "daffodil", "egg", "orange", "egg",
-                         "chick", "egg"],
-                   more=["egg"]),
-}
-
-
 def is_figure(kind):
     return kind.split("/")[0] in FIGURES
 
 
 def is_upright(kind):
     return kind.split("/")[0] in UPRIGHT
-
-
-def cast(season, count=None, seed=7):
-    """The kinds for a swarm, as `name/variant`, every variant different."""
-    names = list(SEASONS[season]["cast"])
-    more = SEASONS[season]["more"]
-    count = count or len(names)
-    while len(names) < count:
-        names.append(more[len(names) % len(more)])
-    names = names[:count]
-    seen = {}
-    out = []
-    for name in names:
-        seen[name] = seen.get(name, -1) + 1
-        out.append(f"{name}/{(seed + seen[name] * 5) % 97}")
-    return out
 
 
 # ---------------------------------------------------------------- finishing
@@ -504,39 +478,3 @@ def figure(kind):
         out.append((p["n"], p["h"] * scale, p["bevel"] * scale, p["hb"] * scale,
                     p["mat"], ell))
     return out
-
-
-# ---------------------------------------------------------------- the calendar
-
-def easter(year):
-    """Easter Sunday, by the anonymous Gregorian algorithm (Meeus/Jones/Butcher)."""
-    a, b, c = year % 19, year // 100, year % 100
-    d, e = b // 4, b % 4
-    f = (b + 8) // 25
-    g = (b - f + 1) // 3
-    h = (19 * a + b - d - g + 15) % 30
-    i, k = c // 4, c % 4
-    m = (32 + 2 * e + 2 * i - h - k) % 7
-    n = (a + 11 * h + 22 * m) // 451
-    month = (h + m - 7 * n + 114) // 31
-    day = (h + m - 7 * n + 114) % 31 + 1
-    return datetime.date(year, month, day)
-
-
-def first_advent(year):
-    """The fourth Sunday before Christmas Day."""
-    christmas = datetime.date(year, 12, 25)
-    sunday_before = christmas - datetime.timedelta(days=(christmas.weekday() + 1) % 7 or 7)
-    return sunday_before - datetime.timedelta(weeks=3)
-
-
-def season_of(day=None):
-    """christmas from the first Sunday of Advent to Epiphany, easter from
-    two weeks before Easter Sunday to Easter Monday, otherwise None."""
-    day = day or datetime.date.today()
-    if day >= first_advent(day.year) or day <= datetime.date(day.year, 1, 6):
-        return "christmas"
-    e = easter(day.year)
-    if e - datetime.timedelta(days=14) <= day <= e + datetime.timedelta(days=1):
-        return "easter"
-    return None

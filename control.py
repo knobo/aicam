@@ -9,6 +9,7 @@ ever deals with one kind of message.
 import json
 import os
 import queue
+import signal
 import socket
 import threading
 
@@ -17,6 +18,42 @@ def default_socket_path():
     runtime = os.environ.get("XDG_RUNTIME_DIR") or f"/tmp/aicam-{os.getuid()}"
     os.makedirs(runtime, exist_ok=True)
     return os.path.join(runtime, "aicam.sock")
+
+
+def guard_paths(device):
+    """Where guard.py, which holds the loopback for `aicam --hold`, takes its
+    frames (a FIFO) and says who it is and what size it opened (a file)."""
+    base = os.path.join(os.path.dirname(default_socket_path()),
+                        f"aicam-{os.path.basename(device)}")
+    return base + ".fifo", base + ".guard"
+
+
+def guard_pid(device):
+    """The guard holding `device`, if one is alive."""
+    try:
+        with open(guard_paths(device)[1]) as f:
+            pid = int(f.read().split()[0])
+    except (OSError, ValueError, IndexError):
+        return None
+    # Not just alive: a guard that was killed leaves its file behind, and the
+    # number may be somebody else's by now. This is who gets signalled.
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            return pid if b"guard.py" in f.read() else None
+    except OSError:
+        return None
+
+
+def stop_guard(device):
+    """Tell a guard to let go of the loopback. For one whose aicam died or was
+    killed: an aicam that stops properly does this itself."""
+    pid = guard_pid(device)
+    if pid:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            return None
+    return pid
 
 
 class ControlServer:

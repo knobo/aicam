@@ -10,12 +10,13 @@ pipeline.
 import collections
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
 import time
 import tkinter as tk
-from tkinter import filedialog, ttk
+from tkinter import filedialog, messagebox, ttk
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, HERE)
@@ -23,11 +24,13 @@ sys.path.insert(0, HERE)
 import control  # noqa: E402
 import history  # noqa: E402
 import hud  # noqa: E402
+import scenery  # noqa: E402
 import settings  # noqa: E402
 
 BACKGROUNDS = os.path.join(HERE, "backgrounds")
-# shapes3d.PALETTES, spelled out: importing it would load torch into the panel.
-# tests/test_shapes.py keeps the two in step.
+# A tile for each of scenery.PRESETS, the backgrounds that are one name;
+# tests/test_scenery.py checks none is missing. Presets of your own, from
+# scenery.json, get tiles after these.
 # Spec, tile label, glyph, and whether the tile wears the warm status colour.
 # Three to a row; the second row is the seasons, and SEASON is whichever of
 # them the calendar says, or the gold between them. The third has nothing
@@ -64,11 +67,16 @@ SLIDERS = [
     ("frame_zoom", 1, 2.5, "Auto-frame zoom"),
     ("ink_width", 1, 20, "Ink width"),
 ]
-# The same, but they live under WEATHER, next to what they turn up and down.
+# The same, but they live next to what they turn up and down: under WEATHER,
+# and under MIX for what only a rendered background has.
 WEATHER_SLIDERS = [
     ("weather_amount", 0, 2, "How much falls"),
+]
+MIX_SLIDERS = [
+    ("figure_count", 0, scenery.MOST, "How many figures"),
+    ("figure_size", 0.4, 2, "Figure size"),
     ("aurora", 0, 2, "Aurora strength"),
-    ("shooting_stars", 0, 6, "Shooting stars a minute"),
+    ("shooting_stars", 0, 6, "Shooting stars/min"),
 ]
 # What aicam prints on stderr as it starts, in order, so the panel can tell how
 # far a launch has come. Lines missing (no gestures) just skip a step.
@@ -88,7 +96,13 @@ class Panel:
         self.connected = False
         self._suppress = False
         self.proc = None
-        self.launching = False
+        self.last = {}              # what aicam last said of itself; {} when silent
+        self.phase = None           # waiting, loading, standby or live; None when silent
+        self.pid = None             # the held aicam that last answered, while it lives
+        self.output = "/dev/video10"    # the loopback it holds, as it last said
+        self.stopping = False       # stop() was asked for, and aicam is not gone yet
+        self._closing = False
+        self.launching = False      # ENGAGE sent, and aicam still says "waiting"
         self.aborted = False
         self.failed = False
         self.snapshot = None
@@ -108,15 +122,27 @@ class Panel:
         foot.columnconfigure(1, weight=1)
         self.run_button = hud.Button(foot, "▶ ENGAGE", self.toggle_run,
                                      height=36, size=15)
-        self.run_button.grid(row=1, column=1, sticky="ew")
+        self.run_button.grid(row=2, column=1, sticky="ew")
+        # What lets the picture out to the meeting, and takes it back. Only
+        # there while aicam runs; until it is pressed the meeting sees a card.
+        self.live_button = hud.Button(foot, "● GO LIVE", self.toggle_live,
+                                      color=hud.RED, height=36, size=15)
+        self.live_button.grid(row=1, column=0, columnspan=2, sticky="ew",
+                              pady=(0, hud.px(4)))
+        self.live_button.grid_remove()
         self.capture_button = hud.Button(foot, "◉ CAPTURE", self.capture,
                                          color=hud.BRIGHT, height=36, size=13)
         self.capture_button.configure(width=hud.px(130), state="disabled")
-        self.capture_button.grid(row=1, column=0, sticky="ew", padx=(0, hud.px(6)))
+        self.capture_button.grid(row=2, column=0, sticky="ew", padx=(0, hud.px(6)))
         self.snapshot_link = hud.Button(foot, "", self.open_snapshot, color=hud.SOFT,
                                         height=20, size=10)
         self.snapshot_link.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 5))
         self.snapshot_link.grid_remove()
+        # AI Cam itself: off, there is no camera for the meeting to pick and
+        # nothing of aicam runs. On is what opening the panel does.
+        self.stream = tk.BooleanVar()
+        hud.Toggle(foot, "VIRTUAL CAMERA", self.stream, self.toggle_stream).grid(
+            row=3, column=0, columnspan=2, sticky="ew", pady=(hud.px(4), 0))
 
         self.header = hud.Header(root)
         self.header.grid(row=0, column=0, columnspan=2, sticky="ew", padx=hud.px(8),
@@ -254,13 +280,16 @@ class Panel:
                                    pady=(0, 4))
         # The rendered shapes first and as big as the reactions: one click,
         # no menu, and the one background here that needs no file at all.
-        for i, (spec, label, glyph, warm) in enumerate(SHAPES):
+        reg = scenery.registries()
+        tiles = SHAPES + [(f"{scenery.PREFIX}:{name}", name.upper(), "✎", False)
+                          for name in reg["presets"] if name not in scenery.PRESETS]
+        for i, (spec, label, glyph, warm) in enumerate(tiles):
             column = i % 3
             hud.Button(box, label, lambda spec=spec: self.send({"background": spec}),
                        glyph=glyph, height=46, color=hud.AMBER if warm else None).grid(
                 row=1 + i // 3, column=column, sticky="ew",
                 padx=(0 if column == 0 else 4, 0), pady=(0, 4))
-        first = 1 + (len(SHAPES) + 2) // 3
+        first = 1 + (len(tiles) + 2) // 3
         for row, buttons in enumerate([
                 [("BUNDLED…", self.pick_bundled, 1),
                  ("IMAGE/VIDEO…", self.pick_background, 1),
@@ -282,6 +311,28 @@ class Panel:
         entry.grid(row=row + 2, column=0, columnspan=2, sticky="ew", padx=(0, 4))
         entry.bind("<Return>", lambda _e: self.use_url())
         hud.Button(box, "PASTE URL", self.use_url).grid(row=row + 2, column=2, sticky="ew")
+
+        # A rendered background taken apart: one wall, any figures, any sky.
+        # Each chip flips one ingredient of whatever is running and sends the
+        # recipe that makes; the lit ones are what is in it now.
+        box = self._section(body, "MIX A BACKGROUND")
+        box.columnconfigure((0, 1, 2, 3), weight=1, uniform="mix")
+        self.recipe, self.chips = scenery.Recipe(), {}
+        row = 0
+        for title, names in (("WALL · one of", reg["walls"]),
+                             ("FIGURES · any of", reg["casts"]),
+                             ("SKY · any of", scenery.SKY),
+                             ("POLYHEDRA MADE OF", reg["materials"])):
+            self._label(box, title).grid(row=row, column=0, columnspan=4, sticky="w",
+                                         pady=(2, 1))
+            for i, name in enumerate(names):
+                chip = hud.Button(box, name.upper(), lambda n=name: self.mix(n))
+                chip.grid(row=row + 1 + i // 4, column=i % 4, sticky="ew",
+                          padx=(0 if i % 4 == 0 else 4, 0), pady=(0, 3))
+                self.chips[name] = chip
+            row += 1 + (len(names) + 3) // 4
+        for i, entry in enumerate(MIX_SLIDERS):
+            self._slider(box, *entry).grid(row=row + i, column=0, columnspan=4, sticky="ew")
 
         self._startup_section(body)
 
@@ -396,11 +447,15 @@ class Panel:
         way it starts next time. Needs a running aicam to ask."""
         reply = self.send({"query": "state"})
         state = reply.get("state", {}) if reply and reply.get("ok") else None
-        if state is None:
-            self.header.show("OFFLINE", "start aicam first: there is nothing to copy")
+        # One that only holds its card answers too, and has no look to copy:
+        # taking its silence on the background for "none" would erase yours.
+        if state is None or state.get("phase") in ("waiting", "loading"):
+            self.header.show(self.header.mode, "ENGAGE first: there is nothing to copy")
             return
         # The state calls the face guard nothing, so it keeps its saved value.
-        changes = {k: state[k] for k in settings.KEYS if k in state}
+        # Held, the preview is open because holding opened it, not by choice.
+        changes = {k: state[k] for k in settings.KEYS
+                   if k in state and not (k == "preview" and state.get("hold"))}
         settings.update(settings.clean(changes) | {"background": state.get("background")})
         self._load_startup()
 
@@ -555,41 +610,127 @@ class Panel:
             self.connected = False
             return None
 
-    def toggle_run(self):
-        """Start aicam if nothing answers, otherwise ask it to stop.
+    def launch(self, failed=None):
+        """Start aicam held: the loopback with a card on it, and nothing more.
 
-        Stopping goes through the socket, never a kill: aicam has to close its
-        ffmpeg cleanly or v4l2loopback is left wedged for the next run.
+        So "AI Cam" is there to pick in the meeting from the moment the panel
+        opens. The camera and the models wait for ENGAGE, and the picture for
+        GO LIVE. `failed` is why the one before it is gone, for it to show.
         """
-        if self.connected:
-            self.send({"quit": True})
-            return
-        if self.launching and self.proc is not None and self.proc.poll() is None:
-            # Still loading its models: SIGTERM ends it at once, and once the
-            # loopback is open aicam treats it as a clean stop instead.
-            self.aborted = True
-            self.proc.terminate()
-            self.run_button.configure(text="◌ ABORTING", state="disabled")
-            return
         here = os.path.dirname(os.path.realpath(__file__))
         # The venv has mediapipe; the interpreter running the panel may not.
         venv = os.path.join(here, ".venv", "bin", "python")
         cmd = [venv if os.path.exists(venv) else sys.executable,
-               os.path.join(here, "aicam.py")]
+               os.path.join(here, "aicam.py"), "--hold"]
         # Nothing else is passed: ~/.config/aicam/settings.json, which the
         # STARTUP DEFAULTS section edits, is what aicam reads for the rest.
         if self.socket_path:
             cmd += ["--socket", self.socket_path]
-        with open(LOG, "w") as log:
+        # Appending, so ENGAGE can empty the file under a running aicam and
+        # the boot log then reads this start's lines and no earlier one's.
+        if failed:
+            cmd.append(f"--failed={failed}")    # and its log is the evidence: kept
+        else:
+            open(LOG, "w").close()
+        with open(LOG, "a") as log:
             self.proc = subprocess.Popen(cmd, stderr=log)
-        self.launching = True
-        self.failed = self.progress.fault = False
-        self.progress.configure(value=0)
-        self.stage.configure(text="starting Python and CUDA…", foreground=hud.MUTED)
-        self._show_boot(True)
-        self.aborted = False
-        self.run_button.configure(text="✕ ABORT START", state="normal", color=hud.AMBER)
-        self.header.show("BOOTING", "starting aicam…")
+        self.failed = self.progress.fault = self.aborted = self.stopping = False
+        self._show_boot(False)
+
+    def toggle_run(self):
+        """ENGAGE a waiting aicam, abort one that is loading, send a running
+        one back to waiting, and start one if there is none.
+
+        Never a kill: aicam has to close its ffmpeg cleanly or v4l2loopback is
+        left wedged for the next run.
+        """
+        phase = self.phase
+        if self.launching:
+            return      # ENGAGE is on its way; there is nothing to abort yet
+        if phase in ("standby", "live"):
+            # Back to its card if it is held; one started by hand just stops.
+            self.send({"disengage": True} if self.last.get("hold") else {"quit": True})
+        elif phase == "loading" and self.last.get("pid"):
+            # The main thread is inside a model load and reads no socket; a
+            # signal is what reaches it. SIGUSR1 keeps a held loopback open.
+            self.aborted = True
+            os.kill(self.last["pid"],
+                    signal.SIGUSR1 if self.last.get("hold") else signal.SIGTERM)
+            self.run_button.configure(text="◌ ABORTING", state="disabled")
+        elif phase == "waiting":
+            open(LOG, "w").close()
+            self.send({"engage": True})
+            self.launching = True
+            self.failed = self.progress.fault = self.aborted = False
+            self.progress.configure(value=0)
+            self.stage.configure(text="opening the camera…", foreground=hud.MUTED)
+            self._show_boot(True)
+            self.run_button.configure(text="✕ ABORT START", state="normal", color=hud.AMBER)
+            self.header.show("BOOTING", "starting aicam…")
+        elif self.proc is None or self.proc.poll() is not None:
+            self.launch()
+
+    def toggle_live(self):
+        self.send({"live": self.phase != "live"})
+
+    def _there(self):
+        """A held aicam that has answered and still exists, answering or not:
+        it says nothing for the two seconds it takes to restart itself."""
+        return self.pid is not None and os.path.exists(f"/proc/{self.pid}")
+
+    def stop(self):
+        """End aicam for good, loopback and all. Never with a kill: SIGTERM is
+        one it closes its ffmpeg on, and what reaches it inside a model load
+        or its own restart, where it reads no socket."""
+        self.stopping = self.aborted = True     # aborted: an exit by SIGTERM is no fault
+        # What the panel last saw is up to half a second old: an aicam that
+        # has since closed its socket to restart gets the signal instead.
+        if self.phase in ("waiting", "standby", "live") and \
+                self.send({"quit": True}) is not None:
+            return
+        try:
+            if self.last.get("pid") or self._there():
+                os.kill(self.last.get("pid") or self.pid, signal.SIGTERM)
+            elif self.proc is not None and self.proc.poll() is None:
+                self.proc.terminate()       # never got as far as answering
+        except OSError:
+            pass                            # it went by itself since the last poll
+        # Caught before its handlers were up, aicam just dies, and its guard
+        # would take that for a crash and keep the card out.
+        control.stop_guard(self.output)
+
+    def toggle_stream(self):
+        if not self.stream.get():
+            self.stop()
+        elif self.phase is None and not self._there() and \
+                (self.proc is None or self.proc.poll() is not None):
+            self.launch()
+
+    def close(self):
+        """An aicam that only holds a card is there for this panel and goes
+        with it. One that is running may be in a meeting, or may just have
+        been forgotten with the camera on: that one is asked about."""
+        if self._closing:
+            return              # a second click on the cross, under the question
+        self._closing = True
+        try:
+            if self.phase in ("loading", "standby", "live"):
+                stop = messagebox.askyesnocancel(
+                    "aicam", "Stop the camera too?", parent=self.root,
+                    detail={"live": "You are live in the meeting.",
+                            "loading": "aicam is starting."}.get(
+                                self.phase, "The camera is on, and the meeting sees the card.")
+                    + "\n\nYes closes AI Cam for the meeting as well. No leaves it "
+                      "running without the panel; `aicamctl stop` ends it later.")
+                if stop is None:
+                    return          # cancelled: the panel stays
+                if stop:
+                    self.stop()
+            else:
+                self.stop()
+            self.root.destroy()
+        finally:
+            self._closing = False
 
     def _show_boot(self, on):
         """The boot sequence takes the telemetry's place, and gives it back."""
@@ -627,7 +768,7 @@ class Panel:
         if self.root.state() not in ("iconic", "withdrawn"):
             t = time.monotonic()
             self.header.tick(t)
-            if self.launching:
+            if self.launching or self.phase == "loading":
                 self.progress.tick(t)
         self.root.after(66, self.animate)
 
@@ -640,6 +781,11 @@ class Panel:
     def _stage_reached(lines):
         return max((i + 1 for i, stage in enumerate(STAGES)
                     if any(stage in line for line in lines)), default=0)
+
+    def mix(self, name):
+        """Flip one ingredient of the rendered background that is running. From
+        any other background, the mix starts as a bare noir wall with it."""
+        self.send({"background": self.recipe.toggled(name).spec()})
 
     def trigger(self, name):
         self.send({"trigger": name})
@@ -819,8 +965,13 @@ class Panel:
         # leave the panel stuck on whatever it last showed.
         self.root.after(500, self.refresh)
         reply = self.send({"query": "state"})
-        if reply and reply.get("ok"):
-            state = reply.get("state", {})
+        self.last = state = reply.get("state", {}) if reply and reply.get("ok") else {}
+        # An aicam that says nothing of a phase is one from before there were any.
+        self.phase = phase = state.get("phase", "live") if reply and reply.get("ok") else None
+        if state.get("hold"):
+            self.pid, self.output = state.get("pid"), state.get("output") or self.output
+        if phase in ("standby", "live"):
+            self.stream.set(not self.stopping)
             # Do not fight the user: only adopt values while the slider is idle.
             self._suppress = True
             for key, var in self.vars.items():
@@ -832,11 +983,14 @@ class Panel:
 
             # Same rule as the sliders: do not overwrite a box the user is in.
             self.run_button.configure(text="■ DISENGAGE", state="normal", color=hud.RED)
+            self.live_button.configure(
+                text="◼ OFF AIR" if phase == "live" else "● GO LIVE",
+                color=hud.AMBER if phase == "live" else hud.RED)
+            self.live_button.grid()
             self.capture_button.configure(state="normal")
             self.record_button.configure(state="normal")
-            if self.launching or self.failed:
-                self.launching = self.failed = False
-                self._show_boot(False)
+            self.launching = self.failed = False
+            self._show_boot(False)
             self.preview.set(bool(state.get("preview")))
             self.muted.set(bool(state.get("muted")))
             self.mirror.set(bool(state.get("mirror")))
@@ -854,6 +1008,16 @@ class Panel:
             if not self._in_box(self.tool_box):
                 self.tool.set(state.get("tool", "pen"))
             background = state.get("background")
+            self.recipe, lit = scenery.Recipe(), set()
+            if scenery.is_spec(background):
+                try:
+                    self.recipe = r = scenery.parse(background)
+                    lit = {r.wall, r.material or scenery.look(r)[0]["material"], *r.sky,
+                           *(name for name, _ in r.cast)}
+                except ValueError:
+                    pass        # a recipe from a scenery.json this panel has not got
+            for name, chip in self.chips.items():
+                chip.configure(color=hud.AMBER if name in lit else hud.CYAN)
             self.background_label.configure(
                 text=background if background and background.startswith("desktop")
                 else os.path.basename(background) if background else "none")
@@ -861,7 +1025,8 @@ class Panel:
             fps = hud.num(state.get("fps"))
             if fps is not None:
                 self.fps_history.append(fps)
-            self.header.show("MUTED" if state.get("muted") else
+            self.header.show("STANDBY" if phase == "standby" else
+                             "MUTED" if state.get("muted") else
                              "REC" if state.get("recording") else "LIVE", self._info(state))
             self.telemetry.show(state, self.fps_history)
             self.events.show(state.get("events"))
@@ -882,19 +1047,66 @@ class Panel:
                     self.snapshot_link.configure(text=f"{icon} {os.path.basename(path)}  ↗")
                     self.snapshot_link.grid()
         else:
+            self.live_button.grid_remove()
             self.capture_button.configure(state="disabled")
             self.record_button.configure(state="disabled")
             alive = self.proc is not None and self.proc.poll() is None
-            if alive and self.launching:
-                # Still booting while a launch we made is loading its model.
+            # Only the moment between ENGAGE and aicam saying it is loading. A
+            # start that fails at once is next heard of waiting again, failed,
+            # but only after the silence of its restart, which ends this.
+            self.launching = self.launching and phase == "waiting"
+            # A held aicam restarts itself after DISENGAGE, an abort or a
+            # failed start, and says nothing for the two seconds that takes.
+            restarting = self._there()
+            self.stream.set(not self.stopping and (phase is not None or alive or restarting))
+            if phase == "loading" or self.launching:
+                self.failed = self.progress.fault = False
+                if phase == "loading":
+                    self._show_boot(True)
+                    if not self.aborted:
+                        self.run_button.configure(text="✕ ABORT START", state="normal",
+                                                  color=hud.AMBER)
                 lines = self._aicam_lines()
                 self.progress.configure(value=self._stage_reached(lines))
                 if lines:
-                    self.stage.configure(text=lines[-1].removeprefix("aicam: "))
+                    self.stage.configure(text=lines[-1].removeprefix("aicam: "),
+                                         foreground=hud.MUTED)
                 self.header.show("BOOTING", "starting aicam…")
-            elif not alive:
+            elif phase == "waiting":
+                # Held: the card is out and nothing else runs. A start that
+                # failed ends here too, with aicam saying why.
+                failed = state.get("failed")
+                self.failed = self.progress.fault = bool(failed)
+                self.aborted = False
+                if failed:
+                    self.stage.configure(text=f"failed: {failed}", foreground=hud.RED)
+                self._show_boot(bool(failed))
+                self.run_button.configure(text="▶ ENGAGE", state="normal", color=hud.CYAN)
+                if failed:
+                    self.header.show("FAILED", "aicam did not start - see below")
+                else:
+                    self.header.show("WAITING", f"card on {state.get('output') or 'the loopback'}"
+                                                " · ENGAGE to start the camera")
+                self.telemetry.show(None, ())
+            elif alive or restarting or phase == "stopping":
+                # Started and not answering yet: Python and torch are loading,
+                # at the panel's start and again after every DISENGAGE.
+                self.run_button.configure(
+                    text="◌ STOPPING" if self.stopping else "◌ STARTING", state="disabled")
+                self.header.show("BOOTING", "closing the loopback…" if self.stopping
+                                 else "putting the card out…")
+            elif self.pid is not None and not self.stopping and control.guard_pid(self.output):
+                # A held aicam that answered is gone, nobody asked it to go,
+                # and its guard is keeping the card out: it died. Put a new
+                # one behind the guard at once, so there is something to
+                # ENGAGE again, and have it say what happened.
+                code = self.proc.returncode if self.proc is not None else None
+                self.pid = None
+                self.launch(failed="aicam died" + (f" (exit {code})" if code else "")
+                            + f"; the card stayed out. Its last words are in {LOG}")
+            else:
+                self.pid, self.stopping = None, False
                 if self.proc is not None:
-                    self.launching = False
                     if self.proc.returncode == 0 or self.aborted:
                         self.aborted = False
                         self._show_boot(False)
@@ -911,7 +1123,9 @@ class Panel:
                             foreground=hud.RED)
                         self._show_boot(True)
                     self.proc = None
-                self.run_button.configure(text="▶ ENGAGE", state="normal", color=hud.CYAN)
+                # Not ENGAGE: with no aicam there is no card out either, and
+                # this brings that back first.
+                self.run_button.configure(text="▶ START", state="normal", color=hud.CYAN)
                 if self.failed:
                     self.header.show("FAILED", "aicam did not start - see below")
                 else:
@@ -940,7 +1154,11 @@ def main():
     # className sets WM_CLASS to ("aicam", "Aicam"); without it Tk says "Tk"
     # and the window matches no desktop entry, so it gets no icon in the dock.
     root = tk.Tk(className="aicam")
-    Panel(root, a.socket)
+    panel = Panel(root, a.socket)
+    # Here and not in Panel: the tests build panels, and must not open the loopback.
+    if not panel.connected:
+        panel.launch()
+    root.protocol("WM_DELETE_WINDOW", panel.close)
     root.mainloop()
 
 

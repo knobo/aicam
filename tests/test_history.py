@@ -109,3 +109,12 @@ def test_picking_past_the_end_says_so(tmp_path):
     import pytest
     with pytest.raises(ValueError):
         history.pick(3, str(tmp_path / "history.json"))
+
+
+def test_only_the_last_mix_is_remembered(tmp_path):
+    path = tmp_path / "history.json"
+    for source in ("shapes:dusk", "shapes:night+stars", "shapes:night+stars+snow",
+                   "desktop:left", "shapes:night+stars+snow+christmas"):
+        history.remember(source, path)
+    assert [e["source"] for e in history.load(path)] == \
+        ["shapes:night+stars+snow+christmas", "desktop:left", "shapes:dusk"]

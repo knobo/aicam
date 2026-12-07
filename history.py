@@ -34,6 +34,11 @@ def kind_of(source):
     return "file"
 
 
+def is_mix(source):
+    """A rendered background put together from ingredients, not a preset."""
+    return kind_of(source) == "3d" and "+" in source
+
+
 def label(source):
     """A name short enough for a menu entry."""
     if kind_of(source) == "file":
@@ -66,6 +71,10 @@ def remember(source, path=None):
     """Put a source at the front of the list. Never raises: this is a nicety."""
     path = path or default_path()
     entries = [e for e in load(path) if e.get("source") != source]
+    # The panel sends a new mix for every chip flipped. Only the last one is
+    # worth keeping, or six clicks push every file off the end of the list.
+    if is_mix(source):
+        entries = [e for e in entries if not is_mix(e.get("source", ""))]
     entries.insert(0, {"source": source, "kind": kind_of(source),
                        "used": time.strftime("%Y-%m-%d %H:%M:%S")})
     entries = entries[:LIMIT]

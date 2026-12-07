@@ -38,7 +38,9 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-PREFIX = "shapes"
+import scenery
+
+PREFIX = scenery.PREFIX
 
 # Vertical field of view of the virtual camera. Narrow, like a product lens:
 # a wide one makes the near shapes bulge.
@@ -50,63 +52,12 @@ FIELD_W, FIELD_H = 96, 54
 
 
 def is_shapes_spec(path):
-    return path == PREFIX or (path or "").startswith(PREFIX + ":")
+    return scenery.is_spec(path)
 
 
 def _hex(c):
     c = c.lstrip("#")
     return [int(c[i:i + 2], 16) / 255.0 for i in (0, 2, 4)]
-
-
-# Materials: the two ends of the gradient, and how metallic. Metal reflects in
-# its own colour and has almost no diffuse; lacquer is a coloured base under a
-# clear, white-reflecting coat. In between is candy paint.
-GOLD = ("#fff1b8", "#e0a12e", 1.0)
-MATERIALS = {
-    "noir": [GOLD, ("#fff27a", "#ffb000", 0.35), ("#ff4a4a", "#a8001c", 0.45),
-             GOLD, ("#5dffa0", "#00874a", 0.45)],
-    "dusk": [("#ff5f6d", "#ffc371", 0.0), ("#5b5cff", "#c86cf0", 0.0),
-             ("#00c6ff", "#0058ff", 0.0), ("#f7797d", "#b26cf0", 0.0),
-             ("#3ee98a", "#2cd9e0", 0.0), ("#ffd27a", "#ff6f91", 0.0)],
-}
-
-PALETTES = {
-    # backdrop inner and outer colour, two glows drifting behind the shapes,
-    # and which material set the shapes are made of
-    "noir":   dict(inner="#0d0c0b", outer="#000000", glows=("#2a1f0a", "#1f0a0a"),
-                   glow=0.35, materials="noir"),
-    "dusk":   dict(inner="#2c2452", outer="#0b0a18", glows=("#ff4f8b", "#3f6cff"),
-                   glow=0.22, materials="dusk"),
-    "studio": dict(inner="#f6f3ee", outer="#d3cdc4", glows=("#ffc6d6", "#bcdcff"),
-                   glow=0.35, materials="dusk"),
-    # The seasons float seasons.py's figures instead, and Christmas snows.
-    "christmas": dict(inner="#1a2c44", outer="#050a14", glows=("#5a3410", "#0e3d2c"),
-                      glow=0.4, materials="noir", season="christmas", snow=True,
-                      sizes=(0.85, 1.1)),
-    "easter": dict(inner="#fff6dc", outer="#f1d3a2", glows=("#ffd1e3", "#c9f2d6"),
-                   glow=0.45, materials="dusk", season="easter", sizes=(0.7, 0.95)),
-    # Nothing floating: Christmas's evening with only the snow, and the sky.
-    "snow":   dict(inner="#1a2c44", outer="#050a14", glows=("#5a3410", "#0e3d2c"),
-                   glow=0.4, materials="noir", empty=True, snow=True),
-    "stars":  dict(inner="#0c1230", outer="#02030a", glows=("#1d1648", "#0a2433"),
-                   glow=0.3, materials="noir", empty=True, stars=True),
-    "aurora": dict(inner="#081226", outer="#010308", glows=("#0c2a2a", "#150f33"),
-                   glow=0.25, materials="noir", empty=True, stars=True, aurora=True),
-}
-DEFAULT = "noir"
-# Not a palette: whichever season it is, and the default between them.
-BY_DATE = "season"
-
-
-def palette_of(spec, day=None):
-    name = spec.split(":", 1)[1] if ":" in spec else DEFAULT
-    if name == BY_DATE:
-        import seasons
-        return seasons.season_of(day) or DEFAULT
-    if name not in PALETTES:
-        raise ValueError(f"unknown shapes palette {name!r} "
-                         f"(have {', '.join(PALETTES)}, or {BY_DATE})")
-    return name
 
 
 # ---------------------------------------------------------------- geometry
@@ -461,7 +412,9 @@ class Swarm:
     def __init__(self, count=7, seed=7, aspect=16 / 9, hollow=0.45, cast=None,
                  sizes=(0.5, 0.85)):
         """`cast`, when given, is the kinds to float, one per shape, and
-        `count` is its length; otherwise the tiles and polyhedra take turns."""
+        `count` is its length; otherwise the tiles and polyhedra take turns.
+        With a cast, `hollow` may be a flag per shape and `sizes` a range per
+        shape, which is how a mix of figures and polyhedra is put together."""
         rng = np.random.default_rng(seed)
         self.rng = rng
         self.tan_y = math.tan(FOV / 2)
@@ -470,7 +423,7 @@ class Swarm:
             import seasons
             count = len(cast)
             self.kind = list(cast)
-            self.hollow = [False] * count
+            self.hollow = list(hollow) if isinstance(hollow, (list, tuple)) else [False] * count
             # A nisse on his head is not festive. These stand, sway and turn,
             # and only the rest tumble.
             self.upright = np.array([seasons.is_upright(k) for k in cast])
@@ -482,7 +435,14 @@ class Swarm:
             self.hollow = list(rng.permutation(count) < round(count * hollow))
             self.upright = np.zeros(count, bool)
         self.material = list(rng.permutation(count))
-        self.size = rng.uniform(*sizes, count)
+        if count and isinstance(sizes[0], (list, tuple)):
+            self.size = np.array([rng.uniform(*r) for r in sizes])
+        else:
+            self.size = rng.uniform(*sizes, count)
+        # How many of them are there, and how big all of them are, as dials:
+        # the ones past `count` shrink to nothing, and come back the same.
+        self.count, self.scale = count, 1.0
+        self.show = np.ones(count)
 
         # Mostly towards the sides, where a person usually is not.
         z = rng.uniform(Z_NEAR + 0.5, Z_FAR - 0.5, count)
@@ -505,6 +465,10 @@ class Swarm:
         self.t = 0.0
         self._field = None
         self._previous = None
+
+    def sizes(self):
+        """Each shape's size now: its own, the dial's, and how far in it has faded."""
+        return self.size * self.show * self.scale
 
     def observe(self, field):
         """The blurred matte as a (FIELD_H, FIELD_W) array in 0..1."""
@@ -556,6 +520,7 @@ class Swarm:
         dt = min(max(dt, 0.0), 0.05)
         self.t += dt
         n = len(self.pos)
+        self.show += ((np.arange(n) < self.count) - self.show) * (1 - math.exp(-5.0 * dt))
 
         # The home itself wanders, slowly, so the shapes drift instead of hover.
         wander = np.sin(self.freq * 2 * math.pi * self.t + self.phase)
@@ -570,7 +535,8 @@ class Swarm:
         # Shapes do not pass through each other.
         delta = self.pos[:, None] - self.pos[None]
         dist = np.linalg.norm(delta, axis=-1) + np.eye(n)
-        reach = (self.size[:, None] + self.size[None]) * 0.95
+        size = self.sizes()
+        reach = (size[:, None] + size[None]) * 0.95
         overlap = np.clip(reach - dist, 0, None) * (1 - np.eye(n))
         force += (delta / dist[..., None] * overlap[..., None]).sum(1) * self.CONTACT
 
@@ -1147,24 +1113,37 @@ class Snow:
 
 
 class ShapesBackground:
-    """A background source: `sample(height, width)` hands back one frame."""
+    """A background source: `sample(height, width)` hands back one frame.
 
-    def __init__(self, spec, device, dtype, count=7, seed=7):
+    What is in it is a scenery.Recipe: a wall, a cast of figures, and layers
+    of sky. See scenery.py for how a spec says which.
+    """
+
+    def __init__(self, spec, device, dtype, count=None, seed=7):
+        """`count` builds exactly that many figures and shows them all;
+        without it there are as many as the count dial can ever ask for."""
+        import weather
         self.path = spec
         self.device, self.dtype = device, dtype
-        self.palette = PALETTES[palette_of(spec)]
-        self._materials = MATERIALS[self.palette["materials"]]
-        season = self.palette.get("season")
-        if self.palette.get("empty"):
-            self.swarm = Swarm(seed=seed, cast=[])
-        elif season:
-            import seasons
-            self.swarm = Swarm(seed=seed, cast=seasons.cast(season, seed=seed),
-                               sizes=self.palette.get("sizes", (0.5, 0.85)))
-        else:
-            self.swarm = Swarm(count=count, seed=seed)
-        self.snow = Snow(device, seed=seed) if self.palette.get("snow") else None
-        # How much it snows and how strong the aurora is, 1 being as designed.
+        self.recipe = scenery.parse(spec)
+        self.palette, self._materials = scenery.look(self.recipe)
+        bodies, self.natural = scenery.deal(self.recipe, seed=seed)
+        if count is not None:
+            bodies, self.natural = bodies[:count], min(count, len(bodies))
+        self.swarm = Swarm(seed=seed, cast=[kind for kind, _, _ in bodies],
+                           hollow=[hollow for _, hollow, _ in bodies],
+                           sizes=[sizes for _, _, sizes in bodies])
+        # The dials: how many figures are showing and how big they are.
+        self.figures, self.figure_size = self.natural, 1.0
+        self.swarm.count = self.natural
+        self.swarm.show = (np.arange(len(bodies)) < self.natural).astype(float)
+        # The sky's layers and how much of each the recipe asks for; what
+        # falls is the weather's flakes, here behind you.
+        self.sky = dict(self.recipe.sky)
+        self.flakes = {name: weather.flakes(name, device, seed=seed)
+                       for name in self.sky if scenery.SKY[name] == "flakes"}
+        # More dials: how much falls and how strong the aurora is, 1 being as
+        # the recipe says.
         self.snowfall = self.aurora = 1.0
         # A night sky's shooting stars, a minute: seldom enough that one is
         # still an event. The wait is counted in mean gaps rather than seconds,
@@ -1245,15 +1224,29 @@ class ShapesBackground:
         now = time.monotonic()
         dt = 0.0 if self._clock is None else now - self._clock
         self._clock = now
+        self.swarm.count, self.swarm.scale = self.figures, self.figure_size
         self.swarm.step(dt)
-        if self.snow is not None:
-            self.snow.amount = self.snowfall
-            self.snow.step(min(dt, 0.05), self.swarm.tan_x, self.swarm.tan_y)
+        for name, flakes in self.flakes.items():
+            flakes.amount = self.snowfall * self.sky[name]
+            flakes.step(min(dt, 0.05), self.swarm.tan_x, self.swarm.tan_y)
         return self.render(height, width).to(self.dtype)
+
+    def inherit(self, old):
+        """Carry on from the background this one replaces, where the two are
+        the same: with the same cast the figures stay where they are, and what
+        was falling keeps falling. Changing the wall or the sky from the panel
+        then changes only that."""
+        if not isinstance(old, ShapesBackground):
+            return
+        if old.recipe.cast == self.recipe.cast and len(old.swarm.pos) == len(self.swarm.pos):
+            self.swarm, self.figures = old.swarm, old.figures
+        self.flakes.update({name: old.flakes[name] for name in self.flakes
+                            if name in old.flakes})
+        self._clock, self._meteor_clock = old._clock, self.swarm.t
 
     def shoot(self):
         """A shooting star, now. False where there is no night sky to cross."""
-        if not self.palette.get("stars"):
+        if "stars" not in self.sky:
             return False
         rng = self.swarm.rng
         slope = math.radians(rng.uniform(15, 45))
@@ -1301,15 +1294,15 @@ class ShapesBackground:
         # Tinted: a coloured shape throws a shadow with some of its colour in it.
         keep = 1 - strength[:, None] * (1 - (tints * 0.55).view(-1, 3, 1, 1))
         wall = wall * keep.prod(0)
-        if self.palette.get("aurora"):
+        if "aurora" in self.sky:
             import weather
-            wall = wall + weather.aurora(x, y, t) * self.aurora
+            wall = wall + weather.aurora(x, y, t) * (self.aurora * self.sky["aurora"])
 
         wall = F.interpolate(wall[None], size=(height, width), mode="bilinear",
                              align_corners=False)[0]
-        if self.palette.get("stars"):
+        if "stars" in self.sky:
             import weather
-            wall = wall + weather.stars(height, width, t, dev)
+            wall = wall + weather.stars(height, width, t, dev) * self.sky["stars"]
             self._meteor_wait -= (t - self._meteor_clock) * self.shooting_stars / 60
             self._meteor_clock = t
             if self._meteor_wait <= 0:
@@ -1329,9 +1322,13 @@ class ShapesBackground:
             self._dither = (noise / 255.0).to(dev)
         return wall + self._dither
 
-    def _shade(self, batch, height, width, focal, c, rot, size):
-        """Render one batch of shapes into patches: colour, coverage, corners."""
+    def _shade(self, batch, height, width, focal, c, rot, size, keep=None):
+        """Render one batch of shapes into patches: colour, coverage, corners.
+        `keep` picks out some of the batch, by position in it."""
         idx = batch["index"]
+        if keep is not None:
+            idx = [idx[j] for j in keep]
+            batch = {k: v[keep] for k, v in batch.items() if k != "index"}
         c, rot, size = c[idx], rot[idx], size[idx]
         u = c[:, 0] / c[:, 2] * focal + width / 2
         v = c[:, 1] / c[:, 2] * focal + height / 2
@@ -1366,10 +1363,16 @@ class ShapesBackground:
 
         c = torch.tensor(sw.pos, dtype=torch.float32, device=dev)          # K,3
         rot = torch.tensor(sw.rot, dtype=torch.float32, device=dev)        # K,3,3
-        size = torch.tensor(sw.size, dtype=torch.float32, device=dev)
+        now = sw.sizes()
+        size = torch.tensor(now, dtype=torch.float32, device=dev)
 
-        drawn = [(b["index"], *self._shade(b, height, width, focal, c, rot, size))
-                 for b in self._batches]
+        # A figure faded out, by the count dial, costs nothing: it is not traced.
+        drawn = []
+        for b in self._batches:
+            keep = [j for j, i in enumerate(b["index"]) if now[i] > 0.02]
+            if keep:
+                drawn.append(([b["index"][j] for j in keep],
+                              *self._shade(b, height, width, focal, c, rot, size, keep)))
 
         if drawn:
             idx = [i for b in drawn for i in b[0]]
@@ -1383,8 +1386,8 @@ class ShapesBackground:
             none = torch.zeros(0, device=dev)
             out = self._backdrop(height, width, none, none, none, none,
                                  torch.zeros(0, 3, device=dev), none)
-        if self.snow is not None:
-            out = self.snow.layer(out, focal, near=False)
+        for flakes in self.flakes.values():
+            out = flakes.layer(out, focal, near=False)
 
         # Far to near, each patch over what is already there. The physics keeps
         # shapes from passing through each other, so painter's order is enough.
@@ -1402,6 +1405,6 @@ class ShapesBackground:
             col = colour[:, ay - y:by - y, ax - x:bx - x]
             region = out[:, ay:by, ax:bx]
             out[:, ay:by, ax:bx] = region + (col - region) * a
-        if self.snow is not None:
-            out = self.snow.layer(out, focal, near=True)
+        for flakes in self.flakes.values():
+            out = flakes.layer(out, focal, near=True)
         return out.clamp(0, 1)[None]
