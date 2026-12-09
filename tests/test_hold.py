@@ -29,8 +29,29 @@ def test_held_sink_writes_to_and_closes_a_child_it_has_no_popen_for(tmp_path):
 def test_restart_passes_itself_one_sink_and_the_latest_failure():
     argv = aicam.restart_argv(["aicam.py", "--hold", "--sink=3,9,640,480", "--failed=old"],
                               7, 42, (1920, 1080))
-    assert argv == ["aicam.py", "--hold", "--sink=7,42,1920,1080"]
+    assert argv == ["aicam.py", "--hold", "--no-preview", "--sink=7,42,1920,1080"]
     assert aicam.restart_argv(argv, 7, 42, (1920, 1080), "no camera")[-1] == "--failed=no camera"
+    # A preview that was asked for comes back with the card, once.
+    again = aicam.restart_argv(argv, 7, 42, (1920, 1080), preview=True)
+    assert again == ["aicam.py", "--hold", "--preview", "--sink=7,42,1920,1080"]
+
+
+def test_the_card_goes_to_a_preview_too_while_there_is_one():
+    import io
+    import types
+
+    shown = []
+    sink = types.SimpleNamespace(stdin=io.BytesIO())
+    boot = bootscreen.BootScreen(sink, 320, 180, quiet=True)
+    boot.also = types.SimpleNamespace(show=shown.append)
+    boot.start()
+    time.sleep(0.2)
+    boot.also = None            # switched off: the card carries on without it
+    time.sleep(0.2)
+    boot.stop()
+    out = sink.stdin.getvalue()
+    assert shown and len(shown[0]) == 320 * 180 * 3
+    assert out.startswith(b"".join(shown)) and len(out) > len(b"".join(shown))
 
 
 def test_the_quiet_card_is_the_size_asked_for_and_says_nothing_of_starting():

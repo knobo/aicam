@@ -130,9 +130,10 @@ def main():
     ffmpeg = open_sink(device, width, height, fps)
     # ffmpeg takes over a second to fail against a wedged loopback device.
     time.sleep(1.5)
-    if ffmpeg.poll() is not None:
+    if stopping or ffmpeg.poll() is not None:
+        close_pipe(ffmpeg)      # told to stop before we were even up
         os.unlink(pidfile)
-        sys.exit(1)
+        sys.exit(0 if stopping else 1)
     if os.path.exists(fifo):
         os.unlink(fifo)         # left by a guard that was killed
     os.mkfifo(fifo, 0o600)
@@ -158,12 +159,15 @@ def main():
     except BrokenPipeError:
         pass                    # ffmpeg is gone, and the loopback with it
     finally:
-        for path in (pidfile, fifo):
+        # In this order: the FIFO first, so nobody attaches to a guard that is
+        # going; the pidfile last, since for as long as it names us the next
+        # aicam waits rather than open the loopback beside our ffmpeg.
+        for last in (lambda: os.unlink(fifo), lambda: close_pipe(ffmpeg),
+                     lambda: os.unlink(pidfile)):
             try:
-                os.unlink(path)
+                last()
             except OSError:
                 pass
-        close_pipe(ffmpeg)
 
 
 if __name__ == "__main__":

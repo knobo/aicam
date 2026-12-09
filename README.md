@@ -236,6 +236,11 @@ picture mirrored or not, it reads the right way round half the time:
 | loaded | the card | the finished picture, in the preview | **● GO LIVE** |
 | GO LIVE | you | CAM LIVE | **◼ OFF AIR**, **■ DISENGAGE** |
 
+**PREVIEW** works from the first row on: while the card is all there is, the
+window shows the card, exactly as the meeting gets it, and the picture takes
+its place there when it is ready. Switched on by you, rather than opened by
+ENGAGE, it comes back with the card after DISENGAGE too.
+
 So you can pick **AI Cam** in Teams the moment the panel is open, join, and
 look at yourself before anyone else does. Until ENGAGE there is no camera
 open, no lamp lit and nothing on the GPU. **OFF AIR** puts the card back in the

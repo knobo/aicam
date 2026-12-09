@@ -25,6 +25,7 @@ presets of your own; see `registries`.
 import dataclasses
 import datetime
 import json
+import math
 import os
 import re
 
@@ -201,7 +202,7 @@ def _cast(raw):
         if name not in POLYHEDRA and name not in FIGURES:
             raise ValueError(f"there is no figure {name!r} "
                              f"(have {', '.join(POLYHEDRA + FIGURES)})")
-        members += [name] * int(1 if count is None else count)
+        members += [name] * int(1 if count is None else min(count, MOST))
     if not members:
         raise ValueError("has nobody in it")
     return dict(members=members, more=members)
@@ -321,7 +322,7 @@ def _token(text):
         value = float(number)
     except ValueError:
         value = -1.0
-    if value < 0:
+    if not (math.isfinite(value) and value >= 0):
         raise ValueError(f"{text!r}: after = comes a number, how many or how much")
     return name, value
 
@@ -411,7 +412,8 @@ def deal(recipe, seed=7, most=MOST):
             loose.append((group, members(group)))
         else:
             source = members(group)
-            fixed += [body(next(source), group) for _ in range(int(1 if count is None else count))]
+            fixed += [body(next(source), group)
+                      for _ in range(int(1 if count is None else min(count, MOST)))]
 
     bodies = fixed[:most]
     natural = len(bodies)

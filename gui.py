@@ -427,8 +427,9 @@ class Panel:
         if key == "mode":
             value = self.startup_mode.get()
         elif key == "background":
-            labels = dict(self._backdrops)
-            value = labels.get(self.startup_background.get())
+            # By place, not by label: beach.jpg and beach.mp4 are both "beach".
+            at = self.startup_background_box.current()
+            value = self._backdrops[at][1] if at >= 0 else None
         else:
             value = self.startup[key].get()
         settings.update({key: value})
@@ -449,7 +450,7 @@ class Panel:
         state = reply.get("state", {}) if reply and reply.get("ok") else None
         # One that only holds its card answers too, and has no look to copy:
         # taking its silence on the background for "none" would erase yours.
-        if state is None or state.get("phase") in ("waiting", "loading"):
+        if state is None or state.get("phase", "live") not in ("standby", "live"):
             self.header.show(self.header.mode, "ENGAGE first: there is nothing to copy")
             return
         # The state calls the face guard nothing, so it keeps its saved value.
@@ -653,13 +654,17 @@ class Panel:
         elif phase == "loading" and self.last.get("pid"):
             # The main thread is inside a model load and reads no socket; a
             # signal is what reaches it. SIGUSR1 keeps a held loopback open.
+            try:
+                os.kill(self.last["pid"],
+                        signal.SIGUSR1 if self.last.get("hold") else signal.SIGTERM)
+            except OSError:
+                return          # gone since the last poll; the next one says so
             self.aborted = True
-            os.kill(self.last["pid"],
-                    signal.SIGUSR1 if self.last.get("hold") else signal.SIGTERM)
             self.run_button.configure(text="◌ ABORTING", state="disabled")
         elif phase == "waiting":
             open(LOG, "w").close()
-            self.send({"engage": True})
+            if self.send({"engage": True}) is None:
+                return          # it never heard: still ENGAGE, to press again
             self.launching = True
             self.failed = self.progress.fault = self.aborted = False
             self.progress.configure(value=0)
@@ -779,6 +784,7 @@ class Panel:
 
     @staticmethod
     def _stage_reached(lines):
+        lines = [line for line in lines if "startup defaults" not in line]
         return max((i + 1 for i, stage in enumerate(STAGES)
                     if any(stage in line for line in lines)), default=0)
 
@@ -1050,6 +1056,7 @@ class Panel:
             self.live_button.grid_remove()
             self.capture_button.configure(state="disabled")
             self.record_button.configure(state="disabled")
+            self.preview.set(bool(state.get("preview")))    # of the card, while waiting
             alive = self.proc is not None and self.proc.poll() is None
             # Only the moment between ENGAGE and aicam saying it is loading. A
             # start that fails at once is next heard of waiting again, failed,

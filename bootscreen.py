@@ -178,6 +178,7 @@ class BootScreen:
         self.rate = rate or (TURNING if quiet else RATE)
         self.base = card(width, height, quiet)
         self.stage = ""
+        self.also = None        # a preview, shown each frame as it goes out
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, name="bootscreen", daemon=True)
 
@@ -203,9 +204,12 @@ class BootScreen:
             # restart and into the main loop, which draws it the same way.
             img = advert(self.base, time.time(), min(t / FADE, 1) if self.fade else 1) \
                 if self.quiet else frame(self.base, self.stage, t)
+            data, also = img.tobytes(), self.also
             try:
-                self.sink.stdin.write(img.tobytes())
+                self.sink.stdin.write(data)
                 self.sink.stdin.flush()
             except (OSError, ValueError):
                 return          # ffmpeg is gone; main() will find out and say so
+            if also is not None:
+                also.show(data)
             self._stop.wait(1 / self.rate)

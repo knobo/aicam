@@ -93,6 +93,11 @@ def test_waiting_offers_engage_and_nothing_goes_live(aicam, panel):
     assert panel.run_button["text"] == "▶ ENGAGE"
     assert panel.live_button.winfo_manager() == ""
     assert panel.header.mode == "WAITING"
+    # The PREVIEW switch is the card's window here, and follows aicam.
+    assert not panel.preview.get()
+    aicam.state = {**aicam.state, "preview": True}
+    panel.refresh()
+    assert panel.preview.get()
 
     panel.toggle_run()
     # aicam has not got round to saying "loading" yet: no flicker back to
@@ -106,9 +111,10 @@ def test_waiting_offers_engage_and_nothing_goes_live(aicam, panel):
 @needs_display
 def test_a_card_has_no_look_to_copy_into_the_startup_defaults(aicam, panel):
     gui.settings.save({"background": "shapes:dusk"})
-    aicam.state = {"phase": "waiting", "hold": True}
-    panel.startup_from_running()
-    assert gui.settings.load() == {"background": "shapes:dusk"}
+    for phase in ("waiting", "loading", "stopping"):
+        aicam.state = {"phase": phase, "hold": True}
+        panel.startup_from_running()
+        assert gui.settings.load() == {"background": "shapes:dusk"}
 
     aicam.state = {"phase": "live", "hold": True, "preview": True, "mirror": True,
                    "background": None}
@@ -263,3 +269,23 @@ def test_closing_under_the_question_asks_once_and_a_vanished_aicam_does_not_stop
         m.setattr(panel.root, "destroy", lambda: destroyed.append(True))
         panel.close()
     assert asked == [True] and destroyed == [True]
+
+
+@needs_display
+def test_an_engage_nobody_heard_leaves_the_button_to_press_again(aicam, panel):
+    aicam.state = {"phase": "waiting", "hold": True}
+    panel.refresh()
+    real, panel.socket_path = panel.socket_path, "/nonexistent/aicam.sock"
+    panel.toggle_run()
+    assert not panel.launching
+    panel.socket_path = real
+    panel.refresh()
+    assert panel.run_button["text"] == "▶ ENGAGE"
+    panel.toggle_run()
+    assert aicam.drain() == [{"engage": True}]
+
+
+def test_the_line_naming_the_saved_defaults_is_no_stage_reached():
+    said = ["aicam: startup defaults from /x/settings.json: gestures, mirror"]
+    assert gui.Panel._stage_reached(said) == 0
+    assert gui.Panel._stage_reached(said + ["aicam: gestures active (wave)"]) == 3

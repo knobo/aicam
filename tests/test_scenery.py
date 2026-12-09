@@ -236,3 +236,11 @@ def test_a_new_wall_or_sky_keeps_the_figures_where_they_were():
     other.inherit(old)
     assert other.swarm is not old.swarm and other.figures == 9
     other.inherit(None)                                        # the first one has nothing to inherit
+
+
+def test_a_count_out_of_all_proportion_is_refused_or_cut_to_what_is_drawn():
+    for spec in ("shapes:cube=inf", "shapes:cube=nan"):
+        with pytest.raises(ValueError):
+            scenery.parse(spec)
+    bodies, _ = scenery.deal(scenery.parse("shapes:cube=30000000"))
+    assert len(bodies) == scenery.MOST

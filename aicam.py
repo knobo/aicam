@@ -189,20 +189,25 @@ def hold_sink(device, width, height, fps):
                 fd = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
                 break
             except OSError:
+                # Alive and not reading: still starting, or told to stop and
+                # on its way out. Either way its ffmpeg has the loopback, and
+                # a second one beside it is what wedges the device. Wait.
                 pass
-        if started is None:
+        elif started is None:
             # Its own session: Ctrl-C in our terminal is ours to act on.
             started = subprocess.Popen(
                 [sys.executable, os.path.join(HERE, "guard.py"), device,
                  str(width), str(height), str(fps), fifo, pidfile],
                 start_new_session=True)
-        elif started.poll() is not None or time.monotonic() > deadline:
-            started.terminate()
+        elif started.poll() is not None:
             sys.exit(WEDGED.format(device))
         try:
+            if time.monotonic() > deadline:
+                sys.exit(WEDGED.format(device))
             time.sleep(0.1)
-        except KeyboardInterrupt:       # Ctrl-C before anything holds it for us
-            started.terminate()
+        except BaseException:           # Ctrl-C too, before anything holds it for us
+            if started is not None:
+                started.terminate()
             raise
     os.set_blocking(fd, True)
     with open(pidfile) as f:
@@ -210,16 +215,19 @@ def hold_sink(device, width, height, fps):
     return HeldSink(fd, pid), width, height
 
 
-def restart_argv(argv, fd, pid, size, failed=None):
-    """Our own command line again, with the loopback we are handing ourselves."""
-    argv = [a for a in argv if not a.startswith(("--sink=", "--failed="))]
+def restart_argv(argv, fd, pid, size, failed=None, preview=False):
+    """Our own command line again, with the loopback we are handing ourselves
+    and whether the preview was asked for, which no saved default knows."""
+    argv = [a for a in argv if not a.startswith(("--sink=", "--failed="))
+            and a not in ("--preview", "--no-preview")]
+    argv.append("--preview" if preview else "--no-preview")
     argv.append(f"--sink={fd},{pid},{size[0]},{size[1]}")
     if failed:
         argv.append(f"--failed={failed}")
     return argv
 
 
-def restart(sink, size, failed=None):
+def restart(sink, size, failed=None, preview=False):
     """--hold: back to waiting, as a fresh Python in the same process.
 
     Every model and the CUDA context go with the old image, which nothing
@@ -231,12 +239,21 @@ def restart(sink, size, failed=None):
     sink.stdin.flush()
     fd = sink.stdin.fileno()
     os.set_inheritable(fd, True)
+    # OpenCV opens the camera without close-on-exec. One caught half open by
+    # an ABORT START is released by nobody, and would come along and keep the
+    # camera busy for every start after this.
+    for name in os.listdir("/proc/self/fd"):
+        try:
+            if os.readlink(f"/proc/self/fd/{name}").startswith("/dev/video"):
+                os.set_inheritable(int(name), False)
+        except OSError:
+            pass
     # Ignored signals stay ignored across exec: an ABORT START that arrives
     # while Python is starting again would otherwise kill it, loopback and all.
     signal.signal(signal.SIGUSR1, signal.SIG_IGN)
     sys.stderr.flush()
     os.execv(sys.executable, [sys.executable,
-                              *restart_argv(sys.argv, fd, sink.pid, size, failed)])
+                              *restart_argv(sys.argv, fd, sink.pid, size, failed, preview)])
 
 
 class Preview:
@@ -757,6 +774,11 @@ def main():
     size = (width, height)
     boot = bootscreen.BootScreen(sink, width, height, quiet=args.hold,
                                  fade=not args.sink).start()
+    # Until there is a picture, a preview shows what the meeting sees: the
+    # card. `keep` is whether one was asked for, as opposed to opened by
+    # --hold for the picture, and goes with us back to waiting.
+    keep = args.preview
+    boot.also = preview = open_preview(width, height, args.fps) if keep else None
 
     # From the sink on, nothing may kill ffmpeg outright: that leaves the
     # loopback wedged. While loading, SIGTERM and Ctrl-C unwind through the
@@ -798,15 +820,25 @@ def main():
         # Nothing to abort while waiting, so an ABORT START that comes late is
         # ignored rather than taken for a stop.
         on_signals(handle_signal, signal.SIG_IGN)
-        server.state = {"phase": "waiting", "failed": args.failed, **about}
         engaged = False
         while not (stop or engaged or sink.poll() is not None):
+            # Closed by hand counts as switched off.
+            keep = keep and preview is not None and preview.poll() is None
             for msg in server.drain():
                 stop = stop or bool(msg.get("quit"))
                 engaged = engaged or bool(msg.get("engage"))
+                if "preview" in msg and bool(msg["preview"]) != keep:
+                    keep = not keep
+                    if preview is not None:
+                        preview.close()
+                    boot.also = preview = open_preview(width, height, args.fps) if keep else None
+            server.state = {"phase": "waiting", "failed": args.failed,
+                            "preview": keep, **about}
             time.sleep(0.05)
         if not engaged:
             boot.stop()
+            if preview is not None:
+                preview.close()
             server.close()
             close_pipe(sink)
             print("aicam: stopped", file=sys.stderr)
@@ -814,7 +846,7 @@ def main():
         # Read again: the panel's STARTUP DEFAULTS may have changed while we waited.
         args, used = read_args()
     if server:
-        server.state = {"phase": "loading", **about}
+        server.state = {"phase": "loading", "preview": keep, **about}
 
     on_signals(abort_boot)
     detector = background_source = None
@@ -867,6 +899,8 @@ def main():
         # second Ctrl-C must not cut that short, so from here they only flag.
         on_signals(handle_signal)
         boot.stop()
+        if preview is not None:
+            preview.close()
         if cap is not None:
             cap.release()
         if detector is not None:
@@ -884,7 +918,7 @@ def main():
             elif not isinstance(exc, Disengage):
                 failed = f"{type(exc).__name__}: {exc}"
                 traceback.print_exc()
-            restart(sink, size, failed)
+            restart(sink, size, failed, keep)
         close_pipe(sink)
         if isinstance(exc, (KeyboardInterrupt, Disengage)):
             print("aicam: aborted while starting", file=sys.stderr)
@@ -898,7 +932,11 @@ def main():
     live = not args.hold
     card = bootscreen.card(*size, quiet=True)
     failed = None
-    preview = open_preview(width, height, args.fps) if args.preview or args.hold else None
+    if preview is not None and (preview.poll() is not None or (width, height) != size):
+        preview.close()     # gone, or the camera's size is not the card's
+        preview = None
+    if preview is None and (keep or args.hold):
+        preview = open_preview(width, height, args.fps)
     if server:
         print(f"aicam: control socket at {server.path}", file=sys.stderr)
     gpu = telemetry.GpuPoller() if server else None
@@ -1071,6 +1109,7 @@ def main():
                         if "mute" in msg:
                             set_muted(bool(msg["mute"]))
                         if "preview" in msg:
+                            keep = bool(msg["preview"])
                             if msg["preview"] and (preview is None or preview.poll() is not None):
                                 preview = open_preview(width, height, args.fps)
                                 events.add("preview: on")
@@ -1473,6 +1512,7 @@ def main():
         try:
             if recorder is not None:
                 recorder.close()    # here it may block: the file must be finished
+            keep = keep and preview is not None and preview.poll() is None
             if preview is not None:
                 preview.close()
         finally:
@@ -1482,7 +1522,7 @@ def main():
             if server is not None:
                 server.close()
             if go:
-                restart(sink, size, failed)
+                restart(sink, size, failed, keep)
             close_pipe(sink)
     print("\naicam: stopped", file=sys.stderr)
 
